@@ -1,25 +1,33 @@
 #!/usr/bin/env python3
 """Direct assembly genotyping of BTSAT1 (1.715) 1400 vs 1401 bp haplotypes.
 
-Scans an assembly FASTA (.fa or .fa.gz/.bgz) in a single regex pass for the
-two-locus diagnostic haplotypes spanning the pos 1019 homopolymer (6A vs 7A)
+Scans an assembly FASTA (.fa, .fa.gz, or .fa.zst) in a single regex pass for
+the two-locus diagnostic haplotypes spanning the pos 1019 homopolymer (6A vs 7A)
 and pos 1034 transversion (T vs G), including the recombinant/error controls
 (6A+G and 7A+T). Reports per-chromosome and genome-wide allele counts,
 transition purity, homopolymer error rate, and empirical physical monomer
-spacings (pos[i+1] - pos[i]).
+spacings (pos[i+1] - pos[i]). Implemented using only the Python 3.15+ standard library.
 """
 
-from __future__ import annotations
+import sys
+
+if sys.version_info < (3, 15):
+    raise SystemExit(
+        f"Python 3.15+ is required (found {sys.version_info.major}.{sys.version_info.minor})."
+    )
 
 import argparse
 import collections
 import csv
-import gzip
+import io
 import re
-from typing import Dict, Iterable, List, Tuple
+from collections.abc import Iterator
+from compression import gzip, zstd
+from dataclasses import dataclass, field
+from pathlib import Path
 
-_PLACED_CHROMS = set(map(str, range(1, 30))) | {"X", "Y", "MT"}
-_COMP = {"A": "T", "T": "A", "C": "G", "G": "C"}
+_PLACED_CHROMS: frozenset[str] = frozenset(map(str, range(1, 30))) | {"X", "Y", "MT"}
+_COMP = frozendict({"A": "T", "T": "A", "C": "G", "G": "C"})
 
 # Matches forward GG(A{4,9})CCCCAGGTTCCAAA([ACGT])ACAG or its reverse complement
 _DIAG_RE = re.compile(
@@ -28,7 +36,25 @@ _DIAG_RE = re.compile(
 )
 
 
-def parse_chrom(contig_name: str) -> Tuple[str, bool]:
+@dataclass(slots=True)
+class AlleleBucket:
+    counts: collections.Counter[str] = field(default_factory=collections.Counter)
+    trans: collections.Counter[str] = field(default_factory=collections.Counter)
+    spacings_6at: collections.Counter[int] = field(default_factory=collections.Counter)
+    spacings_7ag: collections.Counter[int] = field(default_factory=collections.Counter)
+
+
+def open_text(path: Path, *, newline: str | None = None) -> io.TextIOBase:
+    with path.open("rb") as probe:
+        magic = probe.read(4)
+    if magic.startswith(b"\x1f\x8b"):
+        return gzip.open(path, "rt", encoding="utf-8", newline=newline)
+    if magic == b"\x28\xb5\x2f\xfd":
+        return zstd.open(path, "rt", encoding="utf-8", newline=newline)
+    return path.open("rt", encoding="utf-8", newline=newline)
+
+
+def parse_chrom(contig_name: str) -> tuple[str, bool]:
     parts = contig_name.split("#")
     suffix = parts[2] if len(parts) >= 3 else parts[-1]
     base = suffix.split(":")[0].split("[")[0]
@@ -37,14 +63,10 @@ def parse_chrom(contig_name: str) -> Tuple[str, bool]:
     return "unplaced", False
 
 
-def iter_fasta(path: str) -> Iterable[Tuple[str, str]]:
-    with open(path, "rb") as probe:
-        magic = probe.read(2)
-    opener = gzip.open if magic == b"\x1f\x8b" else open
-
+def iter_fasta(path: Path) -> Iterator[tuple[str, str]]:
     hdr: str | None = None
-    chunks: List[str] = []
-    with opener(path, "rt") as fin:
+    chunks: list[str] = []
+    with open_text(path) as fin:
         for line in fin:
             line = line.strip()
             if not line:
@@ -60,7 +82,7 @@ def iter_fasta(path: str) -> Iterable[Tuple[str, str]]:
             yield hdr, "".join(chunks).upper()
 
 
-def classify_match(m: re.Match[str]) -> Tuple[str, str, int]:
+def classify_match(m: re.Match[str]) -> tuple[str, str, int]:
     """Return (strand, state_label, anchor_coord) for a diagnostic regex hit."""
     if m.group(1) is not None:
         n_a = len(m.group(1))
@@ -73,35 +95,27 @@ def classify_match(m: re.Match[str]) -> Tuple[str, str, int]:
         strand = "-"
         anchor = m.end()
 
-    if n_a == 6 and snp == "T":
-        state = "6A_T"
-    elif n_a == 7 and snp == "G":
-        state = "7A_G"
-    elif n_a == 6 and snp == "G":
-        state = "6A_G"
-    elif n_a == 7 and snp == "T":
-        state = "7A_T"
-    else:
-        state = "other"
+    match (n_a, snp):
+        case (6, "T"):
+            state = "6A_T"
+        case (7, "G"):
+            state = "7A_G"
+        case (6, "G"):
+            state = "6A_G"
+        case (7, "T"):
+            state = "7A_T"
+        case _:
+            state = "other"
     return strand, state, anchor
 
 
-def make_empty_bucket() -> Dict[str, object]:
-    return {
-        "counts": collections.Counter(),
-        "trans": collections.Counter(),
-        "spacings_6AT": collections.Counter(),
-        "spacings_7AG": collections.Counter(),
-    }
-
-
 def format_allele_row(
-    sample: str, chrom: str, is_placed_str: str, bucket: Dict[str, object]
-) -> List[str]:
-    counts: collections.Counter[str] = bucket["counts"]  # type: ignore[assignment]
-    trans: collections.Counter[str] = bucket["trans"]  # type: ignore[assignment]
-    sp_6at: collections.Counter[int] = bucket["spacings_6AT"]  # type: ignore[assignment]
-    sp_7ag: collections.Counter[int] = bucket["spacings_7AG"]  # type: ignore[assignment]
+    sample: str, chrom: str, is_placed_str: str, bucket: AlleleBucket
+) -> list[str]:
+    counts = bucket.counts
+    trans = bucket.trans
+    sp_6at = bucket.spacings_6at
+    sp_7ag = bucket.spacings_7ag
 
     n_6at = counts["6A_T"]
     n_7ag = counts["7A_G"]
@@ -147,73 +161,76 @@ def format_allele_row(
     ]
 
 
+def _chrom_sort_key(item: tuple[tuple[str, bool], AlleleBucket]) -> tuple[int, str]:
+    c = item[0][0]
+    if c.isdigit():
+        return (0, f"{int(c):03d}")
+    match c:
+        case "X":
+            return (1, "0")
+        case "Y":
+            return (1, "1")
+        case "MT":
+            return (1, "2")
+        case _:
+            return (2, c)
+
+
 def run_genotype(
-    fasta_path: str,
+    fasta_path: Path,
     sample: str,
-    out_alleles: str,
-    out_spacing: str,
+    out_alleles: Path,
+    out_spacing: Path,
     min_spacing: int,
     max_spacing: int,
 ) -> None:
-    chrom_buckets: Dict[Tuple[str, bool], Dict[str, object]] = {}
-    genome_bucket = make_empty_bucket()
-    spacing_hist: Dict[str, collections.Counter[int]] = collections.defaultdict(
-        collections.Counter
+    chrom_buckets: collections.defaultdict[tuple[str, bool], AlleleBucket] = (
+        collections.defaultdict(AlleleBucket)
+    )
+    genome_bucket = AlleleBucket()
+    spacing_hist: collections.defaultdict[str, collections.Counter[int]] = (
+        collections.defaultdict(collections.Counter)
     )
 
     for contig_name, seq in iter_fasta(fasta_path):
         chrom, is_placed = parse_chrom(contig_name)
-        key = (chrom, is_placed)
-        bucket = chrom_buckets.get(key)
-        if bucket is None:
-            bucket = make_empty_bucket()
-            chrom_buckets[key] = bucket
+        bucket = chrom_buckets[(chrom, is_placed)]
 
-        prev_by_strand: Dict[str, Tuple[int, str]] = {}
+        prev_by_strand: dict[str, tuple[int, str]] = {}
         for m in _DIAG_RE.finditer(seq):
             strand, state, anchor = classify_match(m)
-            bucket["counts"][state] += 1  # type: ignore[index]
-            genome_bucket["counts"][state] += 1  # type: ignore[index]
+            bucket.counts[state] += 1
+            genome_bucket.counts[state] += 1
 
             prev = prev_by_strand.get(strand)
             if prev is not None:
                 prev_anchor, prev_state = prev
                 dist = anchor - prev_anchor
                 if min_spacing <= dist <= max_spacing:
-                    if prev_state == "6A_T" and state == "6A_T":
-                        pair_type = "6A_T->6A_T"
-                        bucket["trans"][pair_type] += 1  # type: ignore[index]
-                        genome_bucket["trans"][pair_type] += 1  # type: ignore[index]
-                        bucket["spacings_6AT"][dist] += 1  # type: ignore[index]
-                        genome_bucket["spacings_6AT"][dist] += 1  # type: ignore[index]
-                    elif prev_state == "7A_G" and state == "7A_G":
-                        pair_type = "7A_G->7A_G"
-                        bucket["trans"][pair_type] += 1  # type: ignore[index]
-                        genome_bucket["trans"][pair_type] += 1  # type: ignore[index]
-                        bucket["spacings_7AG"][dist] += 1  # type: ignore[index]
-                        genome_bucket["spacings_7AG"][dist] += 1  # type: ignore[index]
-                    elif {prev_state, state} == {"6A_T", "7A_G"}:
-                        pair_type = "mixed_6AT_7AG"
-                        bucket["trans"][pair_type] += 1  # type: ignore[index]
-                        genome_bucket["trans"][pair_type] += 1  # type: ignore[index]
-                    else:
-                        pair_type = "other"
+                    match (prev_state, state):
+                        case ("6A_T", "6A_T"):
+                            pair_type = "6A_T->6A_T"
+                            bucket.trans[pair_type] += 1
+                            genome_bucket.trans[pair_type] += 1
+                            bucket.spacings_6at[dist] += 1
+                            genome_bucket.spacings_6at[dist] += 1
+                        case ("7A_G", "7A_G"):
+                            pair_type = "7A_G->7A_G"
+                            bucket.trans[pair_type] += 1
+                            genome_bucket.trans[pair_type] += 1
+                            bucket.spacings_7ag[dist] += 1
+                            genome_bucket.spacings_7ag[dist] += 1
+                        case ("6A_T", "7A_G") | ("7A_G", "6A_T"):
+                            pair_type = "mixed_6AT_7AG"
+                            bucket.trans[pair_type] += 1
+                            genome_bucket.trans[pair_type] += 1
+                        case _:
+                            pair_type = "other"
                     spacing_hist[pair_type][dist] += 1
             prev_by_strand[strand] = (anchor, state)
 
-    def chrom_key(item: Tuple[Tuple[str, bool], Dict[str, object]]) -> Tuple[int, str]:
-        c = item[0][0]
-        if c.isdigit():
-            return (0, f"{int(c):03d}")
-        if c == "X":
-            return (1, "0")
-        if c == "Y":
-            return (1, "1")
-        if c == "MT":
-            return (1, "2")
-        return (2, c)
-
-    with open(out_alleles, "w", newline="") as fout:
+    out_alleles.parent.mkdir(parents=True, exist_ok=True)
+    with out_alleles.open("w", encoding="utf-8", newline="") as fout:
         writer = csv.writer(fout, delimiter="\t")
         writer.writerow(
             [
@@ -239,9 +256,10 @@ def run_genotype(
                 "mode_spacing_7AG",
             ]
         )
-        for (chrom, is_placed), bucket in sorted(chrom_buckets.items(), key=chrom_key):
-            # Only emit chromosome rows that actually have at least one diagnostic hit
-            if sum(bucket["counts"].values()) == 0:  # type: ignore[union-attr]
+        for (chrom, is_placed), bucket in sorted(
+            chrom_buckets.items(), key=_chrom_sort_key
+        ):
+            if bucket.counts.total() == 0:
                 continue
             writer.writerow(
                 format_allele_row(
@@ -250,7 +268,8 @@ def run_genotype(
             )
         writer.writerow(format_allele_row(sample, "GENOME_TOTAL", "ALL", genome_bucket))
 
-    with open(out_spacing, "w", newline="") as fout:
+    out_spacing.parent.mkdir(parents=True, exist_ok=True)
+    with out_spacing.open("w", encoding="utf-8", newline="") as fout:
         writer = csv.writer(fout, delimiter="\t")
         writer.writerow(["sample", "pair_type", "spacing_bp", "count"])
         for pair_type in sorted(spacing_hist):
@@ -260,12 +279,22 @@ def run_genotype(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fasta", required=True, help="Assembly FASTA (.fa or .fa.gz)")
+    parser.add_argument(
+        "--fasta", type=Path, required=True, help="Assembly FASTA (.fa, .fa.gz, or .fa.zst)"
+    )
     parser.add_argument("--sample", required=True, help="Sample identifier")
-    parser.add_argument("--out-alleles", required=True, help="Per-chrom & genome allele TSV")
-    parser.add_argument("--out-spacing", required=True, help="Monomer spacing histogram TSV")
-    parser.add_argument("--min-spacing", type=int, default=1200, help="Min consecutive spacing (bp)")
-    parser.add_argument("--max-spacing", type=int, default=1600, help="Max consecutive spacing (bp)")
+    parser.add_argument(
+        "--out-alleles", type=Path, required=True, help="Per-chrom & genome allele TSV"
+    )
+    parser.add_argument(
+        "--out-spacing", type=Path, required=True, help="Monomer spacing histogram TSV"
+    )
+    parser.add_argument(
+        "--min-spacing", type=int, default=1200, help="Min consecutive spacing (bp)"
+    )
+    parser.add_argument(
+        "--max-spacing", type=int, default=1600, help="Max consecutive spacing (bp)"
+    )
     args = parser.parse_args()
     run_genotype(
         fasta_path=args.fasta,

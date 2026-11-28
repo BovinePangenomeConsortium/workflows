@@ -206,6 +206,7 @@ rule srf_build_catalog:
 python3 {params.script} \
   --csv {input.csv} \
   --refs {input.refs} \
+  --append-fallback-refs \
   --out-prefix {params.prefix}
         """
 
@@ -217,6 +218,7 @@ rule srf_chrom_summary:
         membership=rules.srf_build_catalog.output["membership"],
     output:
         tsv="analyses/satellites/chrom_summary/{graph}/{sample}.tsv",
+        arrays="analyses/satellites/chrom_summary/{graph}/{sample}.arrays.tsv",
     params:
         script=workflow.source_path("../scripts/summarize_srf_bed.py"),
     threads: 1
@@ -230,6 +232,7 @@ python3 {params.script} \
   --fai {input.fai} \
   --sample {wildcards.sample} \
   --membership {input.membership} \
+  --arrays-output {output.arrays} \
   --output {output.tsv}
         """
 
@@ -293,6 +296,7 @@ rule srf_catalog_chrom_summary:
         catalog=rules.srf_build_catalog.output["catalog"],
     output:
         tsv="analyses/satellites/unified/{graph}/{sample}.chrom_summary.tsv",
+        arrays="analyses/satellites/unified/{graph}/{sample}.arrays.tsv",
     params:
         script=workflow.source_path("../scripts/summarize_srf_bed.py"),
     threads: 1
@@ -306,6 +310,7 @@ python3 {params.script} \
   --fai {input.fai} \
   --sample {wildcards.sample} \
   --catalog {input.catalog} \
+  --arrays-output {output.arrays} \
   --output {output.tsv}
         """
 
@@ -322,6 +327,11 @@ rule srf_catalog_gather:
             sample=determine_pangenome_samples,
             allow_missing=True,
         ),
+        arrays=expand(
+            rules.srf_catalog_chrom_summary.output["arrays"],
+            sample=determine_pangenome_samples,
+            allow_missing=True,
+        ),
         summary=rules.srf_build_catalog.output["summary"],
         fai=expand(
             rules.panSN_renaming.output["fasta"][1],
@@ -331,6 +341,7 @@ rule srf_catalog_gather:
     output:
         abun_tsv="analyses/satellites/{graph}.unified_abun.tsv",
         chrom_tsv="analyses/satellites/{graph}.unified_chrom_summary.tsv",
+        arrays_tsv="analyses/satellites/{graph}.unified_arrays.tsv",
     localrule: True
     run:
         abun_rows = []
@@ -395,6 +406,14 @@ rule srf_catalog_gather:
 
         with open(output["chrom_tsv"], "w") as fout:
             for idx, fname in enumerate(input.chrom_sum):
+                with open(fname) as fin:
+                    for line_num, line in enumerate(fin):
+                        if line_num == 0 and idx > 0:
+                            continue
+                        fout.write(line)
+
+        with open(output["arrays_tsv"], "w") as fout:
+            for idx, fname in enumerate(input.arrays):
                 with open(fname) as fin:
                     for line_num, line in enumerate(fin):
                         if line_num == 0 and idx > 0:
@@ -480,4 +499,151 @@ rule kmc_check_btsat1_gather:
     shell:
         """
 awk 'FNR>1||NR==1' {input.tsv} > {output.tsv}
+        """
+
+
+rule verify_satellite_arrays:
+    input:
+        fasta=rules.panSN_renaming.output["fasta"],
+        bed=rules.srfutils_catalog.output["bed"],
+        catalog=rules.srf_build_catalog.output["catalog"],
+    output:
+        tsv="analyses/satellites/unified/{graph}/{sample}.array_verification.tsv",
+    params:
+        script=workflow.source_path("../scripts/verify_satellite_arrays.py"),
+    threads: 1
+    resources:
+        mem_mb_per_cpu=2500,
+        runtime="30m",
+    shell:
+        """
+python3 {params.script} verify-bed \
+  --fasta {input.fasta[0]} \
+  --bed {input.bed} \
+  --sample {wildcards.sample} \
+  --catalog {input.catalog} \
+  --output {output.tsv}
+        """
+
+
+rule verify_satellite_arrays_gather:
+    input:
+        tsv=expand(
+            rules.verify_satellite_arrays.output["tsv"],
+            sample=determine_pangenome_samples,
+            allow_missing=True,
+        ),
+    output:
+        tsv="analyses/satellites/{graph}.array_verification.tsv",
+    localrule: True
+    shell:
+        """
+awk 'FNR>1||NR==1' {input.tsv} > {output.tsv}
+        """
+
+
+rule scan_sex_chrom_tandems:
+    input:
+        fasta=rules.panSN_renaming.output["fasta"],
+        catalog=rules.srf_build_catalog.output["catalog"],
+    output:
+        tsv="analyses/satellites/xy_scan/{graph}/{sample}.xy_tandems.tsv",
+    params:
+        script=workflow.source_path("../scripts/verify_satellite_arrays.py"),
+    threads: 1
+    resources:
+        mem_mb_per_cpu=2500,
+        runtime="30m",
+    shell:
+        """
+python3 {params.script} scan-denovo \
+  --fasta {input.fasta[0]} \
+  --sample {wildcards.sample} \
+  --chroms X,Y \
+  --catalog {input.catalog} \
+  --output {output.tsv}
+        """
+
+
+rule scan_sex_chrom_tandems_gather:
+    input:
+        tsv=expand(
+            rules.scan_sex_chrom_tandems.output["tsv"],
+            sample=determine_pangenome_samples,
+            allow_missing=True,
+        ),
+    output:
+        tsv="analyses/satellites/{graph}.xy_denovo_tandems.tsv",
+    localrule: True
+    shell:
+        """
+awk 'FNR>1||NR==1' {input.tsv} > {output.tsv}
+        """
+
+
+def _sat_config_enabled(key, default=True):
+    val = config.get(key, default)
+    if isinstance(val, str):
+        return val.lower() not in ("false", "0", "no", "")
+    return bool(val)
+
+
+def _satellite_cohort_inputs(wildcards):
+    inputs = {
+        "unified_abun": f"analyses/satellites/{wildcards.graph}.unified_abun.tsv",
+        "chrom_summary": f"analyses/satellites/{wildcards.graph}.unified_chrom_summary.tsv",
+        "catalog_summary": f"analyses/satellites/{wildcards.graph}.catalog_summary.tsv",
+        "btsat1_alleles": f"analyses/satellites/{wildcards.graph}.btsat1_alleles.tsv",
+        "btsat1_kmc": f"analyses/satellites/{wildcards.graph}.btsat1_kmc_check.tsv",
+        "array_verify": f"analyses/satellites/{wildcards.graph}.array_verification.tsv",
+        "xy_tandems": f"analyses/satellites/{wildcards.graph}.xy_denovo_tandems.tsv",
+        "metadata": config["metadata"],
+    }
+    if _sat_config_enabled("satellite_use_qc_summary", True):
+        inputs["qc_summary"] = f"analyses/QC_summary.{wildcards.graph}.csv"
+    if _sat_config_enabled("satellite_use_snp_pca", True):
+        inputs["eigenvec"] = f"analyses/QC/PCA/{wildcards.graph}.biSNPs.eigenvec"
+    return inputs
+
+
+rule satellite_cohort_analysis:
+    input:
+        unpack(_satellite_cohort_inputs),
+    output:
+        sex="analyses/satellites/report/{graph}.sex_enrichment.tsv",
+        chrom="analyses/satellites/report/{graph}.chrom_specificity.tsv",
+        lineage="analyses/satellites/report/{graph}.lineage_enrichment.tsv",
+        pca_scores="analyses/satellites/report/{graph}.satellite_pca_scores.tsv",
+        pca_loadings="analyses/satellites/report/{graph}.satellite_pca_loadings.tsv",
+        report="analyses/satellites/report/{graph}.interpretation_report.md",
+    params:
+        script=workflow.source_path("../scripts/analyze_satellite_cohort.py"),
+        out_dir="analyses/satellites/report",
+        qc_flag=lambda wc: (
+            f"--qc-summary analyses/QC_summary.{wc.graph}.csv"
+            if _sat_config_enabled("satellite_use_qc_summary", True)
+            else ""
+        ),
+        pca_flag=lambda wc: (
+            f"--eigenvec analyses/QC/PCA/{wc.graph}.biSNPs.eigenvec"
+            if _sat_config_enabled("satellite_use_snp_pca", True)
+            else ""
+        ),
+    localrule: True
+    shell:
+        """
+python3 {params.script} \
+  --unified-abun {input.unified_abun} \
+  --chrom-summary {input.chrom_summary} \
+  --catalog-summary {input.catalog_summary} \
+  --metadata {input.metadata} \
+  --btsat1-alleles {input.btsat1_alleles} \
+  --btsat1-kmc {input.btsat1_kmc} \
+  --array-verify {input.array_verify} \
+  --xy-tandems {input.xy_tandems} \
+  {params.qc_flag} \
+  {params.pca_flag} \
+  --out-dir {params.out_dir} \
+  --prefix {wildcards.graph} \
+  --privacy-mode
         """

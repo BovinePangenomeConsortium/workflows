@@ -5,14 +5,22 @@ Because KMC stores canonical k-mers, selecting a single deterministic motif
 offset pair `(off_fwd, off_rc)` where `off_rc = k_len - off_fwd - motif_len`
 ensures each assembled BTSAT1 monomer copy maps to at most one canonical
 k-mer in `.kmc.txt`, avoiding ~120x double-counting across sliding windows.
+Implemented using only the Python 3.15+ standard library.
 """
 
-from __future__ import annotations
+import sys
+
+if sys.version_info < (3, 15):
+    raise SystemExit(
+        f"Python 3.15+ is required (found {sys.version_info.major}.{sys.version_info.minor})."
+    )
 
 import argparse
 import csv
-import gzip
-from typing import Dict, List, Tuple
+import io
+from compression import gzip, zstd
+from dataclasses import dataclass
+from pathlib import Path
 
 _RC_TRANS = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 
@@ -21,27 +29,40 @@ def revcomp(seq: str) -> str:
     return seq.translate(_RC_TRANS)[::-1]
 
 
-_MOTIFS: List[Tuple[str, str]] = [
+_MOTIFS: tuple[tuple[str, str], ...] = (
     ("6A_T", "GGAAAAAACCCCAGGTTCCAAATACAG"),
     ("7A_G", "GGAAAAAAACCCCAGGTTCCAAAGACAG"),
     ("6A_G", "GGAAAAAACCCCAGGTTCCAAAGACAG"),
     ("7A_T", "GGAAAAAAACCCCAGGTTCCAAATACAG"),
-]
+)
 _CORE_FWD = "CCCCAGGTTCCAAA"
 _CORE_REV = revcomp(_CORE_FWD)
 
 
-def check_kmc(kmc_path: str, sample: str, output_path: str) -> None:
-    stats: Dict[str, List[int]] = {
-        name: [0, 0, 0] for name, _ in _MOTIFS  # [n_distinct, total_count, max_count]
-    }
-    rc_motifs = {name: (seq, revcomp(seq), len(seq)) for name, seq in _MOTIFS}
+@dataclass(slots=True)
+class MotifStats:
+    n_distinct: int = 0
+    total_count: int = 0
+    max_count: int = 0
 
-    with open(kmc_path, "rb") as probe:
-        magic = probe.read(2)
-    opener = gzip.open if magic == b"\x1f\x8b" else open
 
-    with opener(kmc_path, "rt") as fin:
+def open_text(path: Path, *, newline: str | None = None) -> io.TextIOBase:
+    with path.open("rb") as probe:
+        magic = probe.read(4)
+    if magic.startswith(b"\x1f\x8b"):
+        return gzip.open(path, "rt", encoding="utf-8", newline=newline)
+    if magic == b"\x28\xb5\x2f\xfd":
+        return zstd.open(path, "rt", encoding="utf-8", newline=newline)
+    return path.open("rt", encoding="utf-8", newline=newline)
+
+
+def check_kmc(kmc_path: Path, sample: str, output_path: Path) -> None:
+    stats: dict[str, MotifStats] = {name: MotifStats() for name, _ in _MOTIFS}
+    rc_motifs = frozendict(
+        {name: (seq, revcomp(seq), len(seq)) for name, seq in _MOTIFS}
+    )
+
+    with open_text(kmc_path) as fin:
         for line in fin:
             if _CORE_FWD not in line and _CORE_REV not in line:
                 continue
@@ -53,25 +74,25 @@ def check_kmc(kmc_path: str, sample: str, output_path: str) -> None:
             k_len = len(kmer)
 
             for name, (mf, mr, m_len) in rc_motifs.items():
-                off_fwd = (k_len - m_len) // 2
-                off_rc = k_len - off_fwd - m_len
                 if k_len < m_len:
                     continue
+                off_fwd = (k_len - m_len) // 2
+                off_rc = k_len - off_fwd - m_len
                 if (
                     kmer[off_fwd : off_fwd + m_len] == mf
                     or kmer[off_rc : off_rc + m_len] == mr
                 ):
                     st = stats[name]
-                    st[0] += 1
-                    st[1] += count
-                    if count > st[2]:
-                        st[2] = count
+                    st.n_distinct += 1
+                    st.total_count += count
+                    if count > st.max_count:
+                        st.max_count = count
                     break
 
-    tot_6at = stats["6A_T"][1]
-    tot_7ag = stats["7A_G"][1]
-    max_6at = stats["6A_T"][2]
-    max_7ag = stats["7A_G"][2]
+    tot_6at = stats["6A_T"].total_count
+    tot_7ag = stats["7A_G"].total_count
+    max_6at = stats["6A_T"].max_count
+    max_7ag = stats["7A_G"].max_count
 
     frac_total = (
         f"{tot_7ag / (tot_6at + tot_7ag):.6f}" if (tot_6at + tot_7ag) > 0 else "NA"
@@ -80,7 +101,8 @@ def check_kmc(kmc_path: str, sample: str, output_path: str) -> None:
         f"{max_7ag / (max_6at + max_7ag):.6f}" if (max_6at + max_7ag) > 0 else "NA"
     )
 
-    with open(output_path, "w", newline="") as fout:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8", newline="") as fout:
         writer = csv.writer(fout, delimiter="\t")
         writer.writerow(
             [
@@ -94,14 +116,14 @@ def check_kmc(kmc_path: str, sample: str, output_path: str) -> None:
             ]
         )
         for name, _ in _MOTIFS:
-            n_dist, tot_cnt, max_cnt = stats[name]
+            st = stats[name]
             writer.writerow(
                 [
                     sample,
                     name,
-                    str(n_dist),
-                    str(tot_cnt),
-                    str(max_cnt),
+                    str(st.n_distinct),
+                    str(st.total_count),
+                    str(st.max_count),
                     frac_total,
                     frac_max,
                 ]
@@ -110,9 +132,9 @@ def check_kmc(kmc_path: str, sample: str, output_path: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kmc", required=True, help="Input KMC dump .kmc.txt")
+    parser.add_argument("--kmc", type=Path, required=True, help="Input KMC dump .kmc.txt")
     parser.add_argument("--sample", required=True, help="Sample identifier")
-    parser.add_argument("--output", required=True, help="Output TSV file")
+    parser.add_argument("--output", type=Path, required=True, help="Output TSV file")
     args = parser.parse_args()
     check_kmc(args.kmc, args.sample, args.output)
 
