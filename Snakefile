@@ -27,7 +27,12 @@ wildcard_constraints:
     chromosome="|".join(ALL_CHROMOSOME),
     L=r"\d+",
     reference="|".join(config.get("references", [])),
-    peptides="|".join(config.get("peptides", [])),
+    peptides="|".join(
+        list(config.get("peptides", {}).keys())
+        + list(config.get("panproteomes", {}).keys())
+    ),
+    clustered=r"unclustered|clustered(?:_c\d+)?",
+    outs=r"\d+",
 
 
 try:
@@ -87,5 +92,7 @@ rule all:
         "analyses/QC/PCA/Bovinae.biSNPs.eigenvec",
         "analyses/satellites/Bovinae.csv",
         "analyses/pangene/Bovinae.ARS_UCD2.0_Ensembl.clustered.tsv",
+        "analyses/pangene/Bovinae.ARS_UCD2.0_Ensembl.clustered.call",
+        "analyses/pangene/lineage_events/Bovinae.ARS_UCD2.0_Ensembl.clustered/summary.json",
         "analyses/minigraph/Bovina/L50/mg.gfa",
         "cactus/BosTaurus_n1/graph.gbz",

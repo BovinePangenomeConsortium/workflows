@@ -1,3 +1,59 @@
+def pangene_cfg(key, default=None):
+    return config.get("pangene", {}).get(key, default)
+
+
+def is_panproteome(peptides_name):
+    return peptides_name in config.get("panproteomes", {})
+
+
+def get_cdhit_identity(clustered_wc):
+    if clustered_wc == "clustered":
+        return float(pangene_cfg("cdhit_identity", 0.90))
+    m = re.match(r"^clustered_c(\d+)$", clustered_wc)
+    if m:
+        digits = m.group(1)
+        return float(int(digits) / (10 ** len(digits)))
+    return float(pangene_cfg("cdhit_identity", 0.90))
+
+
+def get_miniprot_outs_token(graph_wc):
+    by_graph = pangene_cfg("miniprot_outs_by_graph", {})
+    val = float(by_graph.get(graph_wc, pangene_cfg("miniprot_outs_default", 0.97)))
+    return f"{val:.4f}".rstrip("0").rstrip(".").replace(".", "")
+
+
+def outs_token_to_float(outs_wc):
+    return float(int(outs_wc) / (10 ** (len(outs_wc) - 1)))
+
+
+def get_panproteome_sources(peptides_name):
+    sources = config["panproteomes"][peptides_name]["sources"]
+    return sorted(sources.items(), key=lambda kv: (int(kv[1].get("priority", 10)), kv[0]))
+
+
+def get_panproteome_merge_inputs(wildcards):
+    deps = []
+    for src, _ in get_panproteome_sources(wildcards.peptides):
+        deps.append(f"analyses/pangene/peptides/{src}.pangene.faa.gz")
+        if pangene_cfg("self_qc_filter", True) and config["peptides"][src].get("self_fasta"):
+            deps.append(f"analyses/pangene/peptides/{src}.self_qc.paf.gz")
+    return deps
+
+
+def get_panproteome_merge_cli_args(wildcards):
+    args = []
+    for src, meta in get_panproteome_sources(wildcards.peptides):
+        prio = int(meta.get("priority", 10))
+        args.append(f"--inputs {src}:{prio}:analyses/pangene/peptides/{src}.pangene.faa.gz")
+        if pangene_cfg("self_qc_filter", True) and config["peptides"][src].get("self_fasta"):
+            args.append(f"--self-paf {src}:analyses/pangene/peptides/{src}.self_qc.paf.gz")
+    return " ".join(args)
+
+
+SINGLE_PEPTIDE_NAMES = list(config.get("peptides", {}).keys())
+PANPROTEOME_NAMES = list(config.get("panproteomes", {}).keys())
+
+
 # We want to rename RefSeq but not Ensembl to match 1-30, X, Y, MT naming
 rule download_annotated_peptides:
     output:
@@ -6,24 +62,33 @@ rule download_annotated_peptides:
             peptides=".pep.faa.gz",
             GTF=".gtf.gz",
         ),
+    wildcard_constraints:
+        peptides="|".join(SINGLE_PEPTIDE_NAMES) if SINGLE_PEPTIDE_NAMES else r"__none__",
     params:
         url_peptides=lambda wildcards: config["peptides"][wildcards.peptides][
             "proteins"
         ],
         url_GTF=lambda wildcards: config["peptides"][wildcards.peptides]["GTF"],
-        url_chromalias="https://hgdownload.soe.ucsc.edu/hubs/GCF/002/263/795/GCF_002263795.3/GCF_002263795.3.chromAlias.txt",
+        url_chromalias=lambda wildcards: config["peptides"][wildcards.peptides].get(
+            "chrom_alias",
+            "https://hgdownload.soe.ucsc.edu/hubs/GCF/002/263/795/GCF_002263795.3/GCF_002263795.3.chromAlias.txt",
+        ),
+        source_type=lambda wildcards: config["peptides"][wildcards.peptides].get(
+            "source",
+            "RefSeq" if "RefSeq" in wildcards.peptides else "Ensembl",
+        ),
     localrule: True
     shell:
         """
 wget --quiet -O {wildcards.peptides}.TMP.fa.gz {params.url_peptides}
 wget --quiet -O {output.GTF} {params.url_GTF}
 
-if [[ "{wildcards.peptides}" == *"RefSeq"* ]]; then
-    wget {params.url_chromalias}
-    zcat {wildcards.peptides}.TMP.fa.gz | awk -F'\\t' 'NR==FNR{{if($0!~/^#/){{key=$1;val=$4;if(val=="")val=key;a[key]=val}}next}} !/^#/{{if($1 in a)$1=a[$1]}}1' GCF_002263795.3.chromAlias.txt - | bgzip -c > {output.peptides}
-    rm GCF_002263795.3.chromAlias.txt {wildcards.peptides}.TMP.fa.gz
-elif [[ "{wildcards.peptides}" == *"Ensembl"* ]]; then
-  mv {wildcards.peptides}.TMP.fa.gz {output.peptides}
+if [[ "{params.source_type}" == "RefSeq" ]]; then
+    wget --quiet -O {wildcards.peptides}.chromAlias.txt {params.url_chromalias}
+    zcat {wildcards.peptides}.TMP.fa.gz | awk -F'\\t' 'NR==FNR{{if($0!~/^#/){{key=$1;val=$4;if(val=="")val=key;a[key]=val}}next}} !/^#/{{if($1 in a)$1=a[$1]}}1' {wildcards.peptides}.chromAlias.txt - | bgzip -c > {output.peptides}
+    rm {wildcards.peptides}.chromAlias.txt {wildcards.peptides}.TMP.fa.gz
+else
+    mv {wildcards.peptides}.TMP.fa.gz {output.peptides}
 fi
         """
 
@@ -40,9 +105,15 @@ rule pangene_getaa:
             peptides=".faa.gz",
             log=".log",
         ),
+    wildcard_constraints:
+        peptides="|".join(SINGLE_PEPTIDE_NAMES) if SINGLE_PEPTIDE_NAMES else r"__none__",
     params:
         canonical=lambda wildcards: (
-            "-c" if wildcards.peptides.endswith("Ensembl") else ""
+            "-c"
+            if config["peptides"][wildcards.peptides].get(
+                "canonical", wildcards.peptides.endswith("Ensembl")
+            )
+            else ""
         ),
     localrule: True
     shell:
@@ -51,22 +122,102 @@ pangene.js getaa {params.canonical} {input.GTF} {input.peptides} 2> {output.log}
         """
 
 
+rule miniprot_self_qc:
+    input:
+        peptides="analyses/pangene/peptides/{peptides}.pangene.faa.gz",
+        fasta=lambda wildcards: config["peptides"][wildcards.peptides]["self_fasta"],
+    output:
+        paf="analyses/pangene/peptides/{peptides}.self_qc.paf.gz",
+    wildcard_constraints:
+        peptides="|".join(SINGLE_PEPTIDE_NAMES) if SINGLE_PEPTIDE_NAMES else r"__none__",
+    threads: 4
+    resources:
+        mem_mb_per_cpu=5000,
+        runtime="1h",
+    shell:
+        """
+miniprot -t {threads} --outs=0.90 -I -u {input.fasta} {input.peptides} |\
+pigz -p {threads} -c > {output.paf}
+        """
+
+
+rule build_panproteome:
+    input:
+        get_panproteome_merge_inputs,
+    output:
+        peptides="analyses/pangene/peptides/{peptides}.pangene.faa.gz",
+        provenance="analyses/pangene/peptides/{peptides}.provenance.tsv",
+    wildcard_constraints:
+        peptides="|".join(PANPROTEOME_NAMES) if PANPROTEOME_NAMES else r"__none__",
+    params:
+        cli_inputs=get_panproteome_merge_cli_args,
+        max_fs=lambda wildcards: int(pangene_cfg("self_qc_max_fs", 0)),
+        max_st=lambda wildcards: int(pangene_cfg("self_qc_max_st", 0)),
+        min_qcov=lambda wildcards: float(pangene_cfg("self_qc_min_qcov", 0.70)),
+    localrule: True
+    shell:
+        """
+python3 scripts/pangene_prepare_panproteome.py merge \
+  {params.cli_inputs} \
+  --max-self-fs {params.max_fs} \
+  --max-self-st {params.max_st} \
+  --min-self-qcov {params.min_qcov} \
+  --out-faa {output.peptides} \
+  --out-provenance {output.provenance}
+        """
+
+
 rule cd_hit_collapse_genes:
     input:
-        peptides=rules.pangene_getaa.output["peptides"],
+        peptides="analyses/pangene/peptides/{peptides}.pangene.faa.gz",
     output:
-        multiext(
-            "analyses/pangene/peptides/{peptides}.pep.clustered.faa",
-            peptides="",
-            clusters=".clstr",
-        ),
+        peptides="analyses/pangene/peptides/{peptides}.pep.{clustered}.raw.faa",
+        clusters="analyses/pangene/peptides/{peptides}.pep.{clustered}.raw.faa.clstr",
+    wildcard_constraints:
+        clustered=r"clustered(?:_c\d+)?",
+    params:
+        identity=lambda wildcards: get_cdhit_identity(wildcards.clustered),
+        cov_short=lambda wildcards: float(pangene_cfg("cdhit_cov_short", 0.80)),
+        cov_long=lambda wildcards: float(pangene_cfg("cdhit_cov_long", 0.80)),
     threads: 2
     resources:
         mem_mb_per_cpu=2500,
         runtime="30m",
     shell:
         """
-cd-hit -i {input.peptides} -o {output.peptides} -c 0.9 -aS 0.8 -n 5 -T {threads} -g 1
+cd-hit -i {input.peptides} -o {output.peptides} -c {params.identity} -aS {params.cov_short} -aL {params.cov_long} -n 5 -T {threads} -g 1
+        """
+
+
+rule relabel_cdhit_clusters:
+    input:
+        peptides=rules.cd_hit_collapse_genes.output["peptides"],
+        clusters=rules.cd_hit_collapse_genes.output["clusters"],
+        provenance=lambda wildcards: (
+            f"analyses/pangene/peptides/{wildcards.peptides}.provenance.tsv"
+            if is_panproteome(wildcards.peptides)
+            else []
+        ),
+    output:
+        peptides="analyses/pangene/peptides/{peptides}.pep.{clustered}.faa",
+        clusters="analyses/pangene/peptides/{peptides}.pep.{clustered}.clstr",
+        catalog="analyses/pangene/peptides/{peptides}.pep.{clustered}.catalog.tsv",
+    wildcard_constraints:
+        clustered=r"clustered(?:_c\d+)?",
+    params:
+        prov_flag=lambda wildcards, input: (
+            f"--provenance {input.provenance}" if input.provenance else ""
+        ),
+    localrule: True
+    shell:
+        """
+python3 scripts/pangene_prepare_panproteome.py relabel \
+  --in-faa {input.peptides} \
+  --in-clstr {input.clusters} \
+  {params.prov_flag} \
+  --out-faa {output.peptides} \
+  --out-clstr {output.clusters} \
+  --out-catalog {output.catalog}
         """
 
 
@@ -124,19 +275,21 @@ rule miniprot_align:
         ),
         splicing=rules.minisplice_predict.output["splicing"],
         peptides=lambda wildcards: (
-            rules.cd_hit_collapse_genes.output["peptides"]
-            if wildcards.clustered == "clustered"
-            else rules.pangene_getaa.output["peptides"]
+            f"analyses/pangene/peptides/{wildcards.peptides}.pep.{wildcards.clustered}.faa"
+            if wildcards.clustered != "unclustered"
+            else f"analyses/pangene/peptides/{wildcards.peptides}.pangene.faa.gz"
         ),
     output:
-        paf="analyses/pangene/{sample}.{peptides}.{clustered}.paf.gz",
+        paf="analyses/pangene/{sample}.{peptides}.{clustered}.outs{outs}.paf.gz",
+    params:
+        outs=lambda wildcards: outs_token_to_float(wildcards.outs),
     threads: 8
     resources:
         mem_mb_per_cpu=5000,
         runtime="2h",
     shell:
         """
-miniprot -t {threads} --outs=0.97 -I -u --spsc={input.splicing} {input.fasta} {input.peptides} |\
+miniprot -t {threads} --outs={params.outs} -I -u --spsc={input.splicing} {input.fasta} {input.peptides} |\
 pigz -p {threads} -c > {output.paf}
         """
 
@@ -144,10 +297,12 @@ pigz -p {threads} -c > {output.paf}
 # note: uses custom ASLeonard/pangene fork with panSN naming scheme support
 rule pangene:
     input:
-        paf=expand(
+        paf=lambda wildcards: expand(
             rules.miniprot_align.output["paf"],
-            sample=determine_pangenome_samples,
-            allow_missing=True,
+            sample=determine_pangenome_samples(wildcards),
+            peptides=wildcards.peptides,
+            clustered=wildcards.clustered,
+            outs=get_miniprot_outs_token(wildcards.graph),
         ),
     output:
         gfa="analyses/pangene/{graph}.{peptides}.{clustered}.gfa",
@@ -165,15 +320,15 @@ rule pangene_matrix:
     input:
         gfa=rules.pangene.output["gfa"],
         clusters=lambda wildcards: (
-            rules.cd_hit_collapse_genes.output["clusters"]
-            if wildcards.clustered == "clustered"
+            f"analyses/pangene/peptides/{wildcards.peptides}.pep.{wildcards.clustered}.clstr"
+            if wildcards.clustered != "unclustered"
             else []
         ),
     output:
         tsv="analyses/pangene/{graph}.{peptides}.{clustered}.tsv",
     params:
         collapse_paralogs=lambda wildcards, input: (
-            f"-d {input.clusters}" if wildcards.clustered == "clustered" else ""
+            f"-d {input.clusters}" if wildcards.clustered != "unclustered" else ""
         ),
     localrule: True
     shell:
@@ -191,4 +346,49 @@ rule pangene_call:
     shell:
         """
 pangene.js call -p -s {input.gfa} > {output}
+        """
+
+
+rule pangene_lineage_analysis:
+    input:
+        gfa=rules.pangene.output["gfa"],
+        metadata=config["metadata"],
+        catalog=lambda wildcards: (
+            f"analyses/pangene/peptides/{wildcards.peptides}.pep.{wildcards.clustered}.catalog.tsv"
+            if wildcards.clustered != "unclustered"
+            else []
+        ),
+        pca=lambda wildcards: (
+            pangene_cfg("pca") if pangene_cfg("pca") else []
+        ),
+        grouping_map=lambda wildcards: (
+            pangene_cfg("grouping_map") if pangene_cfg("grouping_map") else []
+        ),
+    output:
+        summary="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}/summary.json",
+        expansions="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}/top_cnv_expansions.tsv",
+        pavs="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}/top_pav_deletions.tsv",
+        allelic_splits="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}/allelic_splits.tsv",
+        ectopic="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}/ectopic_translocations.tsv",
+        inversions="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}/lineage_inversions.tsv",
+    params:
+        outdir=lambda wildcards, output: str(Path(output.summary).parent),
+        ref_sample=lambda wildcards: pangene_cfg("ref_sample", "85D7A68E_0"),
+        catalog_flag=lambda wildcards, input: f"--cluster-catalog {input.catalog}" if input.catalog else "",
+        pca_flag=lambda wildcards, input: f"--pca {input.pca}" if input.pca else "",
+        map_flag=lambda wildcards, input: f"--grouping-map {input.grouping_map}" if input.grouping_map else "",
+    threads: 1
+    resources:
+        mem_mb_per_cpu=4000,
+        runtime="30m",
+    shell:
+        """
+python3 scripts/pangene_analyze_gfa.py \
+  --gfa {input.gfa} \
+  --metadata {input.metadata} \
+  --ref-sample {params.ref_sample} \
+  {params.catalog_flag} \
+  {params.pca_flag} \
+  {params.map_flag} \
+  --outdir {params.outdir}
         """

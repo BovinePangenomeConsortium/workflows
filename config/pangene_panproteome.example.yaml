@@ -1,0 +1,73 @@
+# Example multi-species Bovinae pan-proteome configuration for snakepit/pangene.smk
+metadata: "BPC_assemblies.csv"
+
+assemblies_dir: "data/assemblies"
+references:
+  ARS_UCD2.0: "data/ARS.fa"
+
+peptides:
+  ARS_UCD2.0_Ensembl:
+    source: "Ensembl"
+    canonical: true
+    proteins: "https://ftp.ensembl.org/pub/release-115/fasta/bos_taurus/pep/Bos_taurus.ARS-UCD2.0.pep.all.fa.gz"
+    GTF: "https://ftp.ensembl.org/pub/release-115/gtf/bos_taurus/Bos_taurus.ARS-UCD2.0.115.gtf.gz"
+    self_fasta: "data/assemblies/85D7A68E_0.fa.gz"
+  ARS_UCD2.0_RefSeq:
+    source: "RefSeq"
+    canonical: false
+    proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/002/263/795/GCF_002263795.3_ARS-UCD2.0/GCF_002263795.3_ARS-UCD2.0_protein.faa.gz"
+    GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/002/263/795/GCF_002263795.3_ARS-UCD2.0/GCF_002263795.3_ARS-UCD2.0_genomic.gtf.gz"
+    chrom_alias: "https://hgdownload.soe.ucsc.edu/hubs/GCF/002/263/795/GCF_002263795.3/GCF_002263795.3.chromAlias.txt"
+    self_fasta: "data/assemblies/85D7A68E_0.fa.gz"
+  # Add non-taurine annotated proteomes (e.g. Brahman/Tharparkar, Yak, Gaur/Banteng, Water buffalo):
+  # Tharparkar_Ensembl:
+  #   source: "Ensembl"
+  #   canonical: true
+  #   proteins: "..."
+  #   GTF: "..."
+  #   self_fasta: "data/assemblies/7BB17341_2.fa.gz"
+  # WildYak_RefSeq:
+  #   source: "RefSeq"
+  #   canonical: false
+  #   proteins: "..."
+  #   GTF: "..."
+  #   self_fasta: "data/assemblies/E9520DBA_1.fa.gz"
+
+panproteomes:
+  Bovinae_PanProteome:
+    sources:
+      ARS_UCD2.0_Ensembl:
+        priority: 1
+      ARS_UCD2.0_RefSeq:
+        priority: 2
+      # Tharparkar_Ensembl:
+      #   priority: 3
+      # WildYak_RefSeq:
+      #   priority: 4
+
+pangene:
+  # Bidirectional CD-HIT coverage prevents short fragments from absorbing full-length multi-domain genes
+  cdhit_identity: 0.90
+  cdhit_cov_short: 0.80
+  cdhit_cov_long: 0.80
+
+  # Self-alignment QC filtering before pan-proteome merging
+  self_qc_filter: true
+  self_qc_max_fs: 0
+  self_qc_max_st: 0
+  self_qc_min_qcov: 0.70
+
+  # Scope-specific miniprot --outs thresholds: strict within Bos/Bovina, slightly relaxed across Bubalus
+  miniprot_outs_default: 0.97
+  miniprot_outs_by_graph:
+    BosTaurus: 0.97
+    BosTaurus_n1: 0.97
+    Bovina: 0.97
+    Bovina_n1: 0.97
+    Bovinae: 0.95
+    Bovinae_n1: 0.95
+
+  # Downstream lineage & structural analysis options
+  ref_sample: "85D7A68E_0"
+  pca: "analyses/PCA/Bovinae.all.eigenvec"
+  grouping_map: "analyses/BPC_grouping_mappings.csv"

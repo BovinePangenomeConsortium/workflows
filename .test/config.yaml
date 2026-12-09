@@ -9,3 +9,17 @@ peptides:
   ARS_UCD2.0_Ensembl:
     proteins: 'https://ftp.ensembl.org/pub/release-115/fasta/bos_taurus/pep/Bos_taurus.ARS-UCD2.0.pep.all.fa.gz'
     GTF: 'https://ftp.ensembl.org/pub/release-115/gtf/bos_taurus/Bos_taurus.ARS-UCD2.0.115.gtf.gz'
+
+pangene:
+  cdhit_identity: 0.90
+  cdhit_cov_short: 0.80
+  cdhit_cov_long: 0.80
+  miniprot_outs_default: 0.97
+  miniprot_outs_by_graph:
+    BosTaurus: 0.97
+    BosTaurus_n1: 0.97
+    Bovina: 0.97
+    Bovina_n1: 0.97
+    Bovinae: 0.95
+    Bovinae_n1: 0.95
+  ref_sample: "85D7A68E_0"
