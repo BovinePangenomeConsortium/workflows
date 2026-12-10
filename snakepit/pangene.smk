@@ -157,7 +157,7 @@ rule build_panproteome:
     localrule: True
     shell:
         """
-python3 scripts/pangene_prepare_panproteome.py merge \
+python3 {workflow.basedir}/scripts/pangene_prepare_panproteome.py merge \
   {params.cli_inputs} \
   --max-self-fs {params.max_fs} \
   --max-self-st {params.max_st} \
@@ -211,7 +211,7 @@ rule relabel_cdhit_clusters:
     localrule: True
     shell:
         """
-python3 scripts/pangene_prepare_panproteome.py relabel \
+python3 {workflow.basedir}/scripts/pangene_prepare_panproteome.py relabel \
   --in-faa {input.peptides} \
   --in-clstr {input.clusters} \
   {params.prov_flag} \
@@ -253,7 +253,7 @@ minisplice predict -t {threads} -c {input.cali[1]} {input.cali[0]} {input.fasta[
 
 rule miniprot_index:
     input:
-        fasta=rules.panSN_renaming.output["fasta"],
+        fasta=rules.panSN_renaming.output["fasta"][0],
     output:
         index="analyses/pangene/{sample}.mpi",
     threads: 4
@@ -271,7 +271,7 @@ rule miniprot_align:
         fasta=(
             rules.miniprot_index.output["index"]
             if config.get("miniprot_index", False)
-            else rules.panSN_renaming.output["fasta"]
+            else rules.panSN_renaming.output["fasta"][0]
         ),
         splicing=rules.minisplice_predict.output["splicing"],
         peptides=lambda wildcards: (
@@ -383,7 +383,7 @@ rule pangene_lineage_analysis:
         runtime="30m",
     shell:
         """
-python3 scripts/pangene_analyze_gfa.py \
+python3 {workflow.basedir}/scripts/pangene_analyze_gfa.py \
   --gfa {input.gfa} \
   --metadata {input.metadata} \
   --ref-sample {params.ref_sample} \
