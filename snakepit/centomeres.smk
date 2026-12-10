@@ -189,10 +189,23 @@ rule srf_gather:
         )
 
 
+rule prepare_bovine_satellite_refs:
+    output:
+        refs="analyses/satellites/bovine_satellite_refs.fa",
+    params:
+        script=workflow.source_path("../scripts/fetch_bovine_satellite_refs.py"),
+        seed=workflow.source_path("../resources/bovine_satellite_refs.fa"),
+    localrule: True
+    shell:
+        """
+python3 {params.script} --seed-fasta {params.seed} --output {output.refs}
+        """
+
+
 rule srf_build_catalog:
     input:
         csv=rules.srf_gather.output["csv"],
-        refs=workflow.source_path("../resources/bovine_satellite_refs.fa"),
+        refs=rules.prepare_bovine_satellite_refs.output["refs"],
     output:
         catalog="analyses/satellites/{graph}.catalog.fa",
         membership="analyses/satellites/{graph}.membership.tsv",
@@ -221,10 +234,7 @@ rule srf_chrom_summary:
         arrays="analyses/satellites/chrom_summary/{graph}/{sample}.arrays.tsv",
     params:
         script=workflow.source_path("../scripts/summarize_srf_bed.py"),
-    threads: 1
-    resources:
-        mem_mb_per_cpu=2500,
-        runtime="30m",
+    localrule: True
     shell:
         """
 python3 {params.script} \
@@ -299,10 +309,7 @@ rule srf_catalog_chrom_summary:
         arrays="analyses/satellites/unified/{graph}/{sample}.arrays.tsv",
     params:
         script=workflow.source_path("../scripts/summarize_srf_bed.py"),
-    threads: 1
-    resources:
-        mem_mb_per_cpu=2500,
-        runtime="30m",
+    localrule: True
     shell:
         """
 python3 {params.script} \
@@ -473,10 +480,7 @@ rule kmc_check_btsat1:
         tsv="analyses/satellites/btsat1/{sample}.kmc_check.tsv",
     params:
         script=workflow.source_path("../scripts/check_kmc_btsat1.py"),
-    threads: 1
-    resources:
-        mem_mb_per_cpu=2500,
-        runtime="30m",
+    localrule: True
     shell:
         """
 python3 {params.script} \
@@ -511,10 +515,7 @@ rule verify_satellite_arrays:
         tsv="analyses/satellites/unified/{graph}/{sample}.array_verification.tsv",
     params:
         script=workflow.source_path("../scripts/verify_satellite_arrays.py"),
-    threads: 1
-    resources:
-        mem_mb_per_cpu=2500,
-        runtime="30m",
+    localrule: True
     shell:
         """
 python3 {params.script} verify-bed \
@@ -647,3 +648,23 @@ python3 {params.script} \
   --prefix {wildcards.graph} \
   --privacy-mode
         """
+
+
+def _default_satellite_graphs():
+    configured = config.get("satellite_graphs")
+    if configured:
+        if isinstance(configured, str):
+            return [g.strip() for g in configured.split(",") if g.strip()]
+        return list(configured)
+    if "Bovinae" in graph_choices:
+        return ["Bovinae"]
+    return list(graph_choices) or ["Bovinae"]
+
+
+rule satellites:
+    input:
+        expand(
+            rules.satellite_cohort_analysis.output["report"],
+            graph=_default_satellite_graphs(),
+        ),
+    localrule: True
