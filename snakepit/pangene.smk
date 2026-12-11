@@ -33,19 +33,21 @@ def get_panproteome_sources(peptides_name):
 
 def get_panproteome_merge_inputs(wildcards):
     deps = []
+    use_self_qc = pangene_cfg("self_qc_filter", True) and not config.get("skip_self_qc", False)
     for src, _ in get_panproteome_sources(wildcards.peptides):
         deps.append(f"analyses/pangene/peptides/{src}.pangene.faa.gz")
-        if pangene_cfg("self_qc_filter", True) and config["peptides"][src].get("self_fasta"):
+        if use_self_qc and config["peptides"][src].get("self_fasta"):
             deps.append(f"analyses/pangene/peptides/{src}.self_qc.paf.gz")
     return deps
 
 
 def get_panproteome_merge_cli_args(wildcards):
     args = []
+    use_self_qc = pangene_cfg("self_qc_filter", True) and not config.get("skip_self_qc", False)
     for src, meta in get_panproteome_sources(wildcards.peptides):
         prio = int(meta.get("priority", 10))
         args.append(f"--inputs {src}:{prio}:analyses/pangene/peptides/{src}.pangene.faa.gz")
-        if pangene_cfg("self_qc_filter", True) and config["peptides"][src].get("self_fasta"):
+        if use_self_qc and config["peptides"][src].get("self_fasta"):
             args.append(f"--self-paf {src}:analyses/pangene/peptides/{src}.self_qc.paf.gz")
     return " ".join(args)
 
@@ -70,8 +72,7 @@ rule download_annotated_peptides:
         ],
         url_GTF=lambda wildcards: config["peptides"][wildcards.peptides]["GTF"],
         url_chromalias=lambda wildcards: config["peptides"][wildcards.peptides].get(
-            "chrom_alias",
-            "https://hgdownload.soe.ucsc.edu/hubs/GCF/002/263/795/GCF_002263795.3/GCF_002263795.3.chromAlias.txt",
+            "chrom_alias", ""
         ),
         source_type=lambda wildcards: config["peptides"][wildcards.peptides].get(
             "source",
@@ -80,15 +81,15 @@ rule download_annotated_peptides:
     localrule: True
     shell:
         """
-wget --quiet -O {wildcards.peptides}.TMP.fa.gz {params.url_peptides}
-wget --quiet -O {output.GTF} {params.url_GTF}
+wget --quiet -O {output.peptides} {params.url_peptides}
+wget --quiet -O {output.GTF}.TMP.gtf.gz {params.url_GTF}
 
-if [[ "{params.source_type}" == "RefSeq" ]]; then
-    wget --quiet -O {wildcards.peptides}.chromAlias.txt {params.url_chromalias}
-    zcat {wildcards.peptides}.TMP.fa.gz | awk -F'\\t' 'NR==FNR{{if($0!~/^#/){{key=$1;val=$4;if(val=="")val=key;a[key]=val}}next}} !/^#/{{if($1 in a)$1=a[$1]}}1' {wildcards.peptides}.chromAlias.txt - | bgzip -c > {output.peptides}
-    rm {wildcards.peptides}.chromAlias.txt {wildcards.peptides}.TMP.fa.gz
+if [[ -n "{params.url_chromalias}" ]]; then
+    wget --quiet -O {output.GTF}.chromAlias.txt {params.url_chromalias}
+    gzip -dc {output.GTF}.TMP.gtf.gz | awk -F'\\t' -v OFS='\\t' 'NR==FNR{{if($0!~/^#/){{key=$1;val=$4;if(val=="")val=key;a[key]=val}}next}} !/^#/{{if($1 in a)$1=a[$1]}}1' {output.GTF}.chromAlias.txt - | bgzip -c > {output.GTF}
+    rm -f {output.GTF}.chromAlias.txt {output.GTF}.TMP.gtf.gz
 else
-    mv {wildcards.peptides}.TMP.fa.gz {output.peptides}
+    mv {output.GTF}.TMP.gtf.gz {output.GTF}
 fi
         """
 
@@ -147,6 +148,7 @@ rule build_panproteome:
     output:
         peptides="analyses/pangene/peptides/{peptides}.pangene.faa.gz",
         provenance="analyses/pangene/peptides/{peptides}.provenance.tsv",
+        qc="analyses/pangene/peptides/{peptides}.merge_qc.tsv",
     wildcard_constraints:
         peptides="|".join(PANPROTEOME_NAMES) if PANPROTEOME_NAMES else r"__none__",
     params:
@@ -154,6 +156,9 @@ rule build_panproteome:
         max_fs=lambda wildcards: int(pangene_cfg("self_qc_max_fs", 0)),
         max_st=lambda wildcards: int(pangene_cfg("self_qc_max_st", 0)),
         min_qcov=lambda wildcards: float(pangene_cfg("self_qc_min_qcov", 0.70)),
+        isoform_mode=lambda wildcards: str(pangene_cfg("isoform_mode", "longest")),
+        min_aa=lambda wildcards: int(pangene_cfg("min_aa", 50)),
+        max_x_frac=lambda wildcards: float(pangene_cfg("max_x_frac", 0.05)),
     localrule: True
     shell:
         """
@@ -162,8 +167,12 @@ python3 {workflow.basedir}/scripts/pangene_prepare_panproteome.py merge \
   --max-self-fs {params.max_fs} \
   --max-self-st {params.max_st} \
   --min-self-qcov {params.min_qcov} \
+  --isoform-mode {params.isoform_mode} \
+  --min-aa {params.min_aa} \
+  --max-x-frac {params.max_x_frac} \
   --out-faa {output.peptides} \
-  --out-provenance {output.provenance}
+  --out-provenance {output.provenance} \
+  --out-qc-tsv {output.qc}
         """
 
 
@@ -185,7 +194,10 @@ rule cd_hit_collapse_genes:
         runtime="30m",
     shell:
         """
-cd-hit -i {input.peptides} -o {output.peptides} -c {params.identity} -aS {params.cov_short} -aL {params.cov_long} -n 5 -T {threads} -g 1
+tmp_in=$(mktemp "${{TMPDIR:-/tmp}}/cdhit_{wildcards.peptides}_{wildcards.clustered}.XXXXXX.faa")
+trap 'rm -f "$tmp_in"' EXIT
+gzip -dc {input.peptides} > "$tmp_in"
+cd-hit -i "$tmp_in" -o {output.peptides} -c {params.identity} -aS {params.cov_short} -aL {params.cov_long} -d 0 -n 5 -T {threads} -g 1
         """
 
 
@@ -202,6 +214,8 @@ rule relabel_cdhit_clusters:
         peptides="analyses/pangene/peptides/{peptides}.pep.{clustered}.faa",
         clusters="analyses/pangene/peptides/{peptides}.pep.{clustered}.clstr",
         catalog="analyses/pangene/peptides/{peptides}.pep.{clustered}.catalog.tsv",
+        qc="analyses/pangene/peptides/{peptides}.pep.{clustered}.qc.json",
+        splits="analyses/pangene/peptides/{peptides}.pep.{clustered}.symbol_splits.tsv",
     wildcard_constraints:
         clustered=r"clustered(?:_c\d+)?",
     params:
@@ -217,7 +231,9 @@ python3 {workflow.basedir}/scripts/pangene_prepare_panproteome.py relabel \
   {params.prov_flag} \
   --out-faa {output.peptides} \
   --out-clstr {output.clusters} \
-  --out-catalog {output.catalog}
+  --out-catalog {output.catalog} \
+  --out-qc-json {output.qc} \
+  --out-splits-tsv {output.splits}
         """
 
 

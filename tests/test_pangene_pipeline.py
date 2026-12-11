@@ -53,6 +53,7 @@ class TestPangenePipeline(unittest.TestCase):
                 "--self-paf", f"ARS_Ensembl:{paf1}",
                 "--out-faa", out_faa,
                 "--out-provenance", out_prov,
+                "--min-aa", "10",
             ]
             subprocess.run(cmd, check=True)
 
@@ -82,6 +83,8 @@ class TestPangenePipeline(unittest.TestCase):
             out_faa = os.path.join(tmp, "relabeled.faa")
             out_clstr = os.path.join(tmp, "relabeled.clstr")
             out_cat = os.path.join(tmp, "catalog.tsv")
+            out_qc_json = os.path.join(tmp, "qc.json")
+            out_splits = os.path.join(tmp, "splits.tsv")
 
             with open(in_faa, "w", encoding="utf-8") as fh:
                 fh.write(">ENSBTAG00009:ENSBTAP9\nMAAAAAAAAA\n")
@@ -113,6 +116,8 @@ class TestPangenePipeline(unittest.TestCase):
                 "--out-faa", out_faa,
                 "--out-clstr", out_clstr,
                 "--out-catalog", out_cat,
+                "--out-qc-json", out_qc_json,
+                "--out-splits-tsv", out_splits,
             ]
             subprocess.run(cmd, check=True)
 
@@ -131,6 +136,93 @@ class TestPangenePipeline(unittest.TestCase):
             self.assertEqual(cat["0"]["is_non_primary_only"], "0")
             self.assertEqual(cat["1"]["gene_symbol"], "MYGENE_c1")
             self.assertEqual(cat["2"]["is_non_primary_only"], "1")
+
+            with open(out_qc_json, "r", encoding="utf-8") as fh:
+                qc_data = json.load(fh)
+            self.assertEqual(qc_data["total_clusters"], 3)
+            self.assertEqual(qc_data["n_same_symbol_splits"], 1)
+            self.assertEqual(qc_data["n_cross_source_symbol_splits"], 1)
+            self.assertEqual(qc_data["clusters_per_source"]["ARS_Ensembl"], 1)
+            self.assertEqual(qc_data["unique_clusters_per_source"]["Yak"], 2)
+
+            with open(out_splits, "r", encoding="utf-8") as fh:
+                splits = list(csv.DictReader(fh, delimiter="\t"))
+            self.assertEqual(len(splits), 1)
+            self.assertEqual(splits[0]["gene_symbol"], "MYGENE")
+            self.assertEqual(splits[0]["split_type"], "cross_source_only")
+            self.assertEqual(splits[0]["cluster_ids"], "0;1")
+
+    def test_merge_hygiene_isoforms_and_qc_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ref_faa = os.path.join(tmp, "refseq.faa.gz")
+            out_faa = os.path.join(tmp, "merged.faa.gz")
+            out_prov = os.path.join(tmp, "prov.tsv")
+            out_qc = os.path.join(tmp, "merge_qc.tsv")
+
+            long_ok = "M" + ("A" * 59)       # 60 aa
+            longer_xp = "M" + ("A" * 69)     # 70 aa
+            np_ok = "M" + ("A" * 61)         # 62 aa (>= 0.80 * 70 = 56) -> preferred NP_ over XP_!
+            np_short = "M" + ("C" * 51)      # 52 aa (< 0.80 * 80 = 64) -> loses to longer XP_
+            xp_long = "M" + ("C" * 79)       # 80 aa
+            too_short = "M" + ("D" * 30)     # 31 aa (< 50)
+            int_stop = "M" + ("E" * 30) + "*" + ("E" * 29)  # 61 aa, internal *
+            trailing_stop = "M" + ("F" * 59) + "*"          # trailing * stripped -> 60 aa OK!
+            high_x = "M" + ("X" * 10) + ("G" * 49)          # 10/60 = 16.7% > 5%
+
+            with gzip.open(ref_faa, "wt", encoding="utf-8") as fh:
+                # 4 MT genes on accession NC_006853.1 -> auto-detected as MT contig
+                fh.write(f">ND1:YP_1 NC_006853.1\n{long_ok}\n")
+                fh.write(f">ND2:YP_2 NC_006853.1\n{long_ok}\n")
+                fh.write(f">COX1:YP_3 NC_006853.1\n{long_ok}\n")
+                fh.write(f">CYTB:YP_4 NC_006853.1\n{long_ok}\n")
+                # Explicit MT contig name
+                fh.write(f">CUSTOMMT:YP_5 chrM\n{long_ok}\n")
+                # Isoforms: NP_ >= 0.8 * max_len beats slightly longer XP_
+                fh.write(f">GENEA:NP_100 1\n{np_ok}\n")
+                fh.write(f">GENEA:XP_200 1\n{longer_xp}\n")
+                # Isoforms: NP_ < 0.8 * max_len loses to longer XP_
+                fh.write(f">GENEB:NP_101 2\n{np_short}\n")
+                fh.write(f">GENEB:XP_201 2\n{xp_long}\n")
+                # Hygiene drops & trailing * survival
+                fh.write(f">SHORTG:XP_300 3\n{too_short}\n")
+                fh.write(f">STOPG:XP_301 3\n{int_stop}\n")
+                fh.write(f">HIGHXG:XP_302 3\n{high_x}\n")
+                fh.write(f">CLEANSTOP:NP_303 3\n{trailing_stop}\n")
+
+            cmd = [
+                sys.executable, os.path.join(SCRIPTS_DIR, "pangene_prepare_panproteome.py"), "merge",
+                "--inputs", f"TestRef:1:{ref_faa}",
+                "--out-faa", out_faa,
+                "--out-provenance", out_prov,
+                "--out-qc-tsv", out_qc,
+            ]
+            subprocess.run(cmd, check=True)
+
+            with gzip.open(out_faa, "rt", encoding="utf-8") as fh:
+                seqs = {}
+                cur = None
+                for line in fh:
+                    if line.startswith(">"):
+                        cur = line[1:].split()[0]
+                        seqs[cur] = []
+                    else:
+                        seqs[cur].append(line.strip())
+                seqs = {k: "".join(v) for k, v in seqs.items()}
+
+            self.assertEqual(set(seqs.keys()), {"GENEA:NP_100", "GENEB:XP_201", "CLEANSTOP:NP_303"})
+            self.assertEqual(seqs["CLEANSTOP:NP_303"], trailing_stop[:-1])
+
+            with open(out_qc, "r", encoding="utf-8") as fh:
+                qc_rows = list(csv.DictReader(fh, delimiter="\t"))
+            self.assertEqual(len(qc_rows), 1)
+            r = qc_rows[0]
+            self.assertEqual(r["raw_records"], "13")
+            self.assertEqual(r["dropped_mt"], "5")
+            self.assertEqual(r["dropped_short"], "1")
+            self.assertEqual(r["dropped_internal_stop"], "1")
+            self.assertEqual(r["dropped_high_x"], "1")
+            self.assertEqual(r["collapsed_isoforms"], "2")
+            self.assertEqual(r["kept_for_cdhit"], "3")
 
     def test_validate_paf_intron_and_retrocopy(self):
         with tempfile.TemporaryDirectory() as tmp:

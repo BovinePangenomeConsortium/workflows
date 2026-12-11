@@ -2,12 +2,13 @@
 """Prepare, self-QC filter, merge, and relabel pan-proteomes for pangene.
 
 Subcommands:
-  merge   Merge one or more pangene-formatted peptide FASTAs with priority order,
-          optional self-alignment PAF QC filtering (fs/st/qcov), and exact-sequence
-          deduplication.
+  merge   Filter (MT, short AA, internal stop, high X, optional self-PAF QC),
+          collapse within-source isoforms, deduplicate exact sequences across
+          prioritized sources, and write provenance + per-source QC summaries.
   relabel Relabel CD-HIT cluster representatives so canonical named genes and
           highest-priority source symbols are preserved without node collisions,
-          updating both the FASTA and .clstr file and emitting cluster_catalog.tsv.
+          updating both the FASTA and .clstr file and emitting cluster_catalog.tsv,
+          a QC JSON summary, and a same-symbol split table.
 """
 
 from __future__ import annotations
@@ -15,10 +16,18 @@ from __future__ import annotations
 import argparse
 import csv
 import gzip
+import json
 import os
 import re
-from collections import defaultdict
-from typing import Dict, Iterable, List, Optional, Tuple
+import statistics
+from collections import Counter, defaultdict
+from typing import Dict, Iterable, List, Optional, Set, Tuple
+
+MT_CONTIG_NAMES = {"MT", "CHRM", "CHRMT"}
+MT_GENE_NAMES = {
+    "ATP6", "ATP8", "COX1", "COX2", "COX3", "CYTB",
+    "ND1", "ND2", "ND3", "ND4", "ND4L", "ND5", "ND6",
+}
 
 
 def open_text(path: str, mode: str = "rt"):
@@ -29,12 +38,19 @@ def open_text(path: str, mode: str = "rt"):
 
 def parse_header(header_line: str) -> Tuple[str, str, str]:
     """Return (token, gene_symbol, prot_id) from a FASTA header line (without leading '>')."""
-    token = header_line.strip().split()[0]
+    parts = header_line.strip().split()
+    token = parts[0] if parts else ""
     if ":" in token:
         gene, prot_id = token.split(":", 1)
     else:
         gene, prot_id = token, token
     return token, gene, prot_id
+
+
+def parse_header_contig(header_line: str) -> str:
+    """Return optional sequence/chromosome token (2nd whitespace field) if present."""
+    parts = header_line.strip().split()
+    return parts[1] if len(parts) > 1 else ""
 
 
 def is_named_gene(gene: str) -> bool:
@@ -99,6 +115,52 @@ def parse_self_paf(path: str) -> Dict[str, Tuple[int, int, float, int]]:
     return best
 
 
+def detect_mt_contigs(raw_entries: List[Tuple[str, str]]) -> Set[str]:
+    """Identify mitochondrial contigs in a source FASTA.
+
+    Marks any contig named MT/chrM/chrMT OR any non-empty contig whose gene
+    symbols overlap >= 4 of the 13 standard vertebrate mitochondrial genes.
+    """
+    mt_contigs: Set[str] = set()
+    contig_mt_genes: Dict[str, Set[str]] = defaultdict(set)
+    for header, _ in raw_entries:
+        _, gene, _ = parse_header(header)
+        contig = parse_header_contig(header)
+        if not contig:
+            continue
+        if contig.upper() in MT_CONTIG_NAMES:
+            mt_contigs.add(contig)
+        g_up = gene.upper()
+        if g_up in MT_GENE_NAMES:
+            contig_mt_genes[contig].add(g_up)
+    for contig, genes in contig_mt_genes.items():
+        if len(genes) >= 4:
+            mt_contigs.add(contig)
+    return mt_contigs
+
+
+def select_best_isoform(group: List[dict]) -> dict:
+    """Pick one isoform per (source, gene), preferring curated NP_ >= 80% max_len."""
+    if len(group) == 1:
+        return group[0]
+    max_len = max(r["aa_len"] for r in group)
+    np_candidates = [
+        r for r in group
+        if r["prot_id"].startswith("NP_") and r["aa_len"] >= 0.80 * max_len
+    ]
+    pool = np_candidates if np_candidates else group
+    pool_sorted = sorted(
+        pool,
+        key=lambda r: (
+            -r["aa_len"],
+            0 if r["prot_id"].startswith("NP_") else 1,
+            r["prot_id"],
+            r["token"],
+        ),
+    )
+    return pool_sorted[0]
+
+
 def cmd_merge(args: argparse.Namespace) -> None:
     parsed_inputs: List[Tuple[str, int, str]] = []
     for spec in args.inputs:
@@ -114,26 +176,78 @@ def cmd_merge(args: argparse.Namespace) -> None:
             raise ValueError(f"--self-paf must be NAME:PATH, got {spec!r}")
         self_pafs[parts[0]] = parse_self_paf(parts[1])
 
-    records = []
+    records: List[dict] = []
+    source_stats: Dict[str, dict] = {}
+
     for source, priority, path in parsed_inputs:
+        raw_entries = list(read_fasta(path))
+        mt_contigs = detect_mt_contigs(raw_entries)
         qc_map = self_pafs.get(source)
-        for header, seq in read_fasta(path):
+
+        stats = source_stats.setdefault(
+            source,
+            {
+                "source": source,
+                "priority": priority,
+                "raw_records": 0,
+                "dropped_mt": 0,
+                "dropped_short": 0,
+                "dropped_internal_stop": 0,
+                "dropped_high_x": 0,
+                "dropped_self_qc": 0,
+                "collapsed_isoforms": 0,
+                "dedup_exact_seq": 0,
+                "kept_for_cdhit": 0,
+                "kept_named": 0,
+                "kept_unnamed": 0,
+                "kept_lengths": [],
+            },
+        )
+
+        src_records: List[dict] = []
+        for header, raw_seq in raw_entries:
+            stats["raw_records"] += 1
+            seq = raw_seq.strip().rstrip("*")
             token, gene, prot_id = parse_header(header)
+            contig = parse_header_contig(header)
             named = is_named_gene(gene)
             aa_len = len(seq)
+            x_frac = (seq.upper().count("X") / aa_len) if aa_len > 0 else 1.0
+
             qc_status = "not_checked"
             qc_fs = ""
             qc_st = ""
             qc_cov = ""
-            passed_qc = True
+            passed = True
             drop_reason = ""
 
-            if qc_map is not None:
+            # 1. Hygiene filters
+            is_mt = (contig in mt_contigs) or (contig.upper() in MT_CONTIG_NAMES)
+            if not args.keep_mt and is_mt:
+                passed = False
+                drop_reason = "mitochondrial"
+                stats["dropped_mt"] += 1
+            elif aa_len < args.min_aa:
+                passed = False
+                drop_reason = "short_aa"
+                stats["dropped_short"] += 1
+            elif not args.keep_internal_stop and "*" in seq:
+                passed = False
+                drop_reason = "internal_stop"
+                stats["dropped_internal_stop"] += 1
+            elif x_frac > args.max_x_frac:
+                passed = False
+                drop_reason = "high_x"
+                stats["dropped_high_x"] += 1
+
+            # 2. Optional self-alignment PAF QC check
+            if passed and qc_map is not None:
                 hit = qc_map.get(token) or qc_map.get(prot_id)
                 if hit is None:
                     qc_status = "unaligned"
-                    passed_qc = False
+                    passed = False
                     drop_reason = "self_unaligned"
+                    stats["dropped_self_qc"] += 1
                 else:
                     fs, st, qcov, _ = hit
                     qc_fs = str(fs)
@@ -148,15 +262,17 @@ def cmd_merge(args: argparse.Namespace) -> None:
                         reasons.append(f"qcov={qcov:.3f}<{args.min_self_qcov}")
                     if reasons:
                         qc_status = "fail"
-                        passed_qc = False
+                        passed = False
                         drop_reason = ";".join(reasons)
+                        stats["dropped_self_qc"] += 1
                     else:
                         qc_status = "pass"
 
-            records.append({
+            src_records.append({
                 "token": token,
                 "gene": gene,
                 "prot_id": prot_id,
+                "contig": contig,
                 "source": source,
                 "priority": priority,
                 "aa_len": aa_len,
@@ -165,13 +281,31 @@ def cmd_merge(args: argparse.Namespace) -> None:
                 "qc_fs": qc_fs,
                 "qc_st": qc_st,
                 "qc_cov": qc_cov,
-                "passed_qc": passed_qc,
+                "passed_qc": passed,
                 "drop_reason": drop_reason,
                 "seq": seq,
                 "kept": 0,
             })
 
-    # Exact-sequence deduplication across sources for QC-passing sequences
+        # 3. Within-source isoform collapsing
+        if args.isoform_mode == "longest":
+            by_gene: Dict[str, List[dict]] = defaultdict(list)
+            for rec in src_records:
+                if rec["passed_qc"]:
+                    by_gene[rec["gene"]].append(rec)
+            for gene, grp in by_gene.items():
+                if len(grp) <= 1:
+                    continue
+                winner = select_best_isoform(grp)
+                for rec in grp:
+                    if rec is not winner:
+                        rec["passed_qc"] = False
+                        rec["drop_reason"] = "isoform_collapsed"
+                        stats["collapsed_isoforms"] += 1
+
+        records.extend(src_records)
+
+    # 4. Exact-sequence deduplication across sources for QC-passing sequences
     by_seq: Dict[str, List[dict]] = defaultdict(list)
     for rec in records:
         if rec["passed_qc"]:
@@ -183,8 +317,17 @@ def cmd_merge(args: argparse.Namespace) -> None:
         winner = grp[0]
         winner["kept"] = 1
         kept_records.append(winner)
+        wstats = source_stats[winner["source"]]
+        wstats["kept_for_cdhit"] += 1
+        if winner["is_named"]:
+            wstats["kept_named"] += 1
+        else:
+            wstats["kept_unnamed"] += 1
+        wstats["kept_lengths"].append(winner["aa_len"])
+
         for loser in grp[1:]:
             loser["drop_reason"] = f"dup_of:{winner['token']}({winner['source']})"
+            source_stats[loser["source"]]["dedup_exact_seq"] += 1
 
     # Ensure unique FASTA tokens across kept records
     seen_tokens: Dict[str, int] = defaultdict(int)
@@ -222,6 +365,30 @@ def cmd_merge(args: argparse.Namespace) -> None:
                 rec["kept"], rec["drop_reason"],
             ])
 
+    if args.out_qc_tsv:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out_qc_tsv)), exist_ok=True)
+        with open(args.out_qc_tsv, "w", newline="", encoding="utf-8") as qf:
+            qw = csv.writer(qf, delimiter="\t")
+            qw.writerow([
+                "source", "priority", "raw_records", "dropped_mt", "dropped_short",
+                "dropped_internal_stop", "dropped_high_x", "dropped_self_qc",
+                "collapsed_isoforms", "dedup_exact_seq", "kept_for_cdhit",
+                "kept_named", "kept_unnamed", "median_aa_len",
+            ])
+            for source, _, _ in parsed_inputs:
+                st = source_stats[source]
+                med_len = (
+                    f"{statistics.median(st['kept_lengths']):.1f}"
+                    if st["kept_lengths"] else "0.0"
+                )
+                qw.writerow([
+                    st["source"], st["priority"], st["raw_records"],
+                    st["dropped_mt"], st["dropped_short"], st["dropped_internal_stop"],
+                    st["dropped_high_x"], st["dropped_self_qc"],
+                    st["collapsed_isoforms"], st["dedup_exact_seq"],
+                    st["kept_for_cdhit"], st["kept_named"], st["kept_unnamed"], med_len,
+                ])
+
 
 def parse_clstr(path: str) -> List[Tuple[str, List[dict]]]:
     """Parse CD-HIT .clstr file into [(cluster_id, [member_dicts]), ...]."""
@@ -256,6 +423,29 @@ def parse_clstr(path: str) -> List[Tuple[str, List[dict]]]:
     return clusters
 
 
+def classify_gene_families(cluster_plans: List[dict]) -> Dict[str, int]:
+    """Count clusters belonging to known multi-gene/polymorphic families."""
+    patterns = [
+        ("OR", re.compile(r"^OR\d")),
+        ("ZNF", re.compile(r"^ZNF\d")),
+        ("BOLA/HLA", re.compile(r"^(BOLA|HLA)")),
+        ("WC1", re.compile(r"^WC1")),
+        ("ULBP", re.compile(r"^ULBP")),
+        ("PAG", re.compile(r"^PAG\d")),
+        ("DEFB", re.compile(r"^DEFB")),
+        ("IFN", re.compile(r"^IFN")),
+        ("KRT", re.compile(r"^(KRT\d|KRTAP)")),
+        ("HIST/H2-H4", re.compile(r"^(HIST|H2A|H2B|H3|H4)")),
+    ]
+    counts: Dict[str, int] = {name: 0 for name, _ in patterns}
+    for cp in cluster_plans:
+        g_up = cp["final_gene"].upper()
+        for name, rx in patterns:
+            if rx.match(g_up):
+                counts[name] += 1
+    return counts
+
+
 def cmd_relabel(args: argparse.Namespace) -> None:
     # Load provenance if supplied
     prov_by_token: Dict[str, dict] = {}
@@ -275,7 +465,6 @@ def cmd_relabel(args: argparse.Namespace) -> None:
     clusters = parse_clstr(args.in_clstr)
 
     # First pass: select ideal gene symbol for each cluster
-    # Order clusters so largest / primary-source / named clusters claim symbols first
     cluster_plans = []
     for cid, members in clusters:
         orig_reps = [m for m in members if m["is_orig_rep"]]
@@ -313,7 +502,14 @@ def cmd_relabel(args: argparse.Namespace) -> None:
         # Best gene symbol: prefer named > priority > original rep > length > name
         enriched_sorted = sorted(
             enriched,
-            key=lambda x: (0 if x["is_named"] else 1, x["priority"], 0 if x["is_orig_rep"] else 1, -x["aa_len"], x["gene"], x["token"]),
+            key=lambda x: (
+                0 if x["is_named"] else 1,
+                x["priority"],
+                0 if x["is_orig_rep"] else 1,
+                -x["aa_len"],
+                x["gene"],
+                x["token"],
+            ),
         )
         best = enriched_sorted[0]
         _, orig_gene, orig_prot = parse_header(orig_rep["token"])
@@ -322,6 +518,7 @@ def cmd_relabel(args: argparse.Namespace) -> None:
             "members": enriched,
             "orig_rep_token": orig_rep["token"],
             "orig_prot_id": orig_prot,
+            "rep_aa_len": orig_rep["aa_len"],
             "preferred_gene": best["gene"],
             "is_named": best["is_named"],
             "min_prio": min_prio,
@@ -330,7 +527,6 @@ def cmd_relabel(args: argparse.Namespace) -> None:
         })
 
     # Assign unique gene prefixes across clusters to prevent pangene node collisions
-    # Higher-priority / named / larger clusters get the bare symbol; subsequent collisions get _c{cid}
     claim_order = sorted(
         range(len(cluster_plans)),
         key=lambda idx: (
@@ -395,6 +591,120 @@ def cmd_relabel(args: argparse.Namespace) -> None:
                 0 if is_prim else 1, member_genes,
             ])
 
+    # Identify same-symbol splits across clusters
+    # Map normalized named gene symbol -> list of (cp, set_of_sources_with_that_gene)
+    gene_cluster_hits: Dict[str, List[Tuple[dict, Set[str], str]]] = defaultdict(list)
+    for cp in cluster_plans:
+        by_upper: Dict[str, Tuple[Set[str], List[Tuple[int, str]]]] = {}
+        for m in cp["members"]:
+            if not m["is_named"]:
+                continue
+            g_up = m["gene"].upper()
+            if g_up not in by_upper:
+                by_upper[g_up] = (set(), [])
+            by_upper[g_up][0].add(m["source"])
+            by_upper[g_up][1].append((m["priority"], m["gene"]))
+        for g_up, (srcs, prio_names) in by_upper.items():
+            best_disp = sorted(prio_names)[0][1]
+            gene_cluster_hits[g_up].append((cp, srcs, best_disp))
+
+    split_rows: List[dict] = []
+    for g_up, hits in gene_cluster_hits.items():
+        if len(hits) < 2:
+            continue
+        src_cluster_counts: Counter = Counter()
+        for _, srcs, _ in hits:
+            for s in srcs:
+                src_cluster_counts[s] += 1
+        split_type = (
+            "within_source_paralog"
+            if any(cnt >= 2 for cnt in src_cluster_counts.values())
+            else "cross_source_only"
+        )
+        disp_symbol = sorted(
+            [(min(m["priority"] for m in cp["members"] if m["gene"].upper() == g_up), disp) for cp, _, disp in hits]
+        )[0][1]
+        split_rows.append({
+            "gene_symbol": disp_symbol,
+            "n_clusters": len(hits),
+            "cluster_ids": ";".join(cp["cid"] for cp, _, _ in hits),
+            "rep_headers": ";".join(cp["new_rep_token"] for cp, _, _ in hits),
+            "sources_by_cluster": ";".join(",".join(sorted(srcs)) for _, srcs, _ in hits),
+            "aa_lengths_by_cluster": ";".join(str(cp["rep_aa_len"]) for cp, _, _ in hits),
+            "split_type": split_type,
+        })
+
+    split_rows.sort(
+        key=lambda r: (
+            0 if r["split_type"] == "cross_source_only" else 1,
+            -r["n_clusters"],
+            r["gene_symbol"],
+        )
+    )
+
+    if args.out_splits_tsv:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out_splits_tsv)), exist_ok=True)
+        with open(args.out_splits_tsv, "w", newline="", encoding="utf-8") as sf:
+            sw = csv.writer(sf, delimiter="\t")
+            sw.writerow([
+                "gene_symbol", "n_clusters", "cluster_ids", "rep_headers",
+                "sources_by_cluster", "aa_lengths_by_cluster", "split_type",
+            ])
+            for r in split_rows:
+                sw.writerow([
+                    r["gene_symbol"], r["n_clusters"], r["cluster_ids"], r["rep_headers"],
+                    r["sources_by_cluster"], r["aa_lengths_by_cluster"], r["split_type"],
+                ])
+
+    if args.out_qc_json:
+        clusters_per_source: Counter = Counter()
+        unique_clusters_per_source: Counter = Counter()
+        total_members = 0
+        named_clusters = 0
+        primary_supported = 0
+
+        for cp in cluster_plans:
+            total_members += cp["n_members"]
+            if cp["is_named"]:
+                named_clusters += 1
+            if cp["min_prio"] == 1:
+                primary_supported += 1
+            for s in cp["sources_present"]:
+                clusters_per_source[s] += 1
+            if len(cp["sources_present"]) == 1:
+                unique_clusters_per_source[cp["sources_present"][0]] += 1
+
+        largest = sorted(cluster_plans, key=lambda c: (-c["n_members"], int(c["cid"])))[:20]
+        qc_summary = {
+            "total_clusters": len(cluster_plans),
+            "total_input_members": total_members,
+            "named_clusters": named_clusters,
+            "unnamed_clusters": len(cluster_plans) - named_clusters,
+            "primary_supported_clusters": primary_supported,
+            "non_primary_only_clusters": len(cluster_plans) - primary_supported,
+            "clusters_per_source": dict(sorted(clusters_per_source.items())),
+            "unique_clusters_per_source": dict(sorted(unique_clusters_per_source.items())),
+            "n_same_symbol_splits": len(split_rows),
+            "n_cross_source_symbol_splits": sum(
+                1 for r in split_rows if r["split_type"] == "cross_source_only"
+            ),
+            "largest_clusters": [
+                {
+                    "cluster_id": cp["cid"],
+                    "rep_header": cp["new_rep_token"],
+                    "gene_symbol": cp["final_gene"],
+                    "n_members": cp["n_members"],
+                    "sources_present": cp["sources_present"],
+                    "member_genes": sorted({m["gene"] for m in cp["members"]}),
+                }
+                for cp in largest
+            ],
+            "family_counts": classify_gene_families(cluster_plans),
+        }
+        os.makedirs(os.path.dirname(os.path.abspath(args.out_qc_json)), exist_ok=True)
+        with open(args.out_qc_json, "w", encoding="utf-8") as jf:
+            json.dump(qc_summary, jf, indent=2)
+
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Prepare and relabel pan-proteomes for pangene.")
@@ -406,8 +716,14 @@ def build_parser() -> argparse.ArgumentParser:
     pm.add_argument("--max-self-fs", type=int, default=0)
     pm.add_argument("--max-self-st", type=int, default=0)
     pm.add_argument("--min-self-qcov", type=float, default=0.70)
+    pm.add_argument("--isoform-mode", choices=["longest", "all"], default="longest")
+    pm.add_argument("--min-aa", type=int, default=50)
+    pm.add_argument("--keep-internal-stop", action="store_true", default=False)
+    pm.add_argument("--max-x-frac", type=float, default=0.05)
+    pm.add_argument("--keep-mt", action="store_true", default=False)
     pm.add_argument("--out-faa", required=True)
     pm.add_argument("--out-provenance", required=True)
+    pm.add_argument("--out-qc-tsv", default="")
     pm.set_defaults(func=cmd_merge)
 
     pr = sub.add_parser("relabel", help="Relabel CD-HIT cluster representatives")
@@ -418,6 +734,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--out-faa", required=True)
     pr.add_argument("--out-clstr", required=True)
     pr.add_argument("--out-catalog", required=True)
+    pr.add_argument("--out-qc-json", default="")
+    pr.add_argument("--out-splits-tsv", default="")
     pr.set_defaults(func=cmd_relabel)
     return p
 
