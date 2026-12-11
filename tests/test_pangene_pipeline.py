@@ -17,6 +17,7 @@ SCRIPTS_DIR = os.path.join(REPO_ROOT, "scripts")
 sys.path.insert(0, SCRIPTS_DIR)
 
 import pangene_analyze_gfa
+import pangene_filter_paf
 import pangene_validate_paf
 
 
@@ -192,6 +193,7 @@ class TestPangenePipeline(unittest.TestCase):
             cmd = [
                 sys.executable, os.path.join(SCRIPTS_DIR, "pangene_prepare_panproteome.py"), "merge",
                 "--inputs", f"TestRef:1:{ref_faa}",
+                "--isoform-mode", "longest",
                 "--out-faa", out_faa,
                 "--out-provenance", out_prov,
                 "--out-qc-tsv", out_qc,
@@ -223,6 +225,185 @@ class TestPangenePipeline(unittest.TestCase):
             self.assertEqual(r["dropped_high_x"], "1")
             self.assertEqual(r["collapsed_isoforms"], "2")
             self.assertEqual(r["kept_for_cdhit"], "3")
+
+    def test_anchor_dedup_priority_rep_tiers_and_filter_paf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ars_ref = os.path.join(tmp, "ars_ref.faa.gz")
+            ars_ens = os.path.join(tmp, "ars_ens.faa.gz")
+            ind_ref = os.path.join(tmp, "ind_ref.faa.gz")
+            buf_ref = os.path.join(tmp, "buf_ref.faa.gz")
+
+            raw_ars = os.path.join(tmp, "raw_ars.pep.faa.gz")
+            raw_ind = os.path.join(tmp, "raw_ind.pep.faa.gz")
+            gtf_ars = os.path.join(tmp, "ars.gtf.gz")
+
+            s50 = "M" + ("A" * 49)
+            s60 = "M" + ("A" * 59)
+            s80 = "M" + ("A" * 79)
+            s_novel = "M" + ("C" * 59)
+            s_multi = "M" + ("D" * 59)
+            s_single = "M" + ("E" * 59)
+            s_ens_only = "M" + ("F" * 59)
+
+            with gzip.open(ars_ref, "wt", encoding="utf-8") as fh:
+                # ANKGENE: NP_ 60aa vs XP_ 80aa -> match_anchor prio=1 picks NP_ (60aa)
+                fh.write(f">ANKGENE:NP_1 1\n{s60}\n")
+                fh.write(f">ANKGENE:XP_1 1\n{s80}\n")
+                # BADLQP: dropped by LQP filter -> rescued by ARS_Ensembl prio=2
+                fh.write(f">BADLQP:XP_2 1\n{s60}\n")
+                # ERV1: dropped as TE/ERV
+                fh.write(f">LOC999:XP_3 1\n{s60}\n")
+
+            with gzip.open(ars_ens, "wt", encoding="utf-8") as fh:
+                fh.write(f">ANKGENE:ENSBTAP1 1\n{s80}\n")  # covered by prio 1 -> anchor_symbol_covered
+                fh.write(f">BADLQP:ENSBTAP2 1\n{s_ens_only}\n")  # prio 1 failed LQP -> rescued here!
+
+            with gzip.open(ind_ref, "wt", encoding="utf-8") as fh:
+                fh.write(f">ANKGENE:XP_IND1 1\n{s60}\n")  # covered by anchor -> dropped
+                fh.write(f">INDNOVEL:XP_IND2 1\n{s_novel}\n")  # novel named -> curated
+                fh.write(f">LOC1001:XP_IND3 1\n{s_multi}\n")  # shared LOC -> curated
+                fh.write(f">LOC1002:XP_IND4 1\n{s_single}\n")  # single-source LOC -> inclusive
+
+            with gzip.open(buf_ref, "wt", encoding="utf-8") as fh:
+                fh.write(f">LOC2001:XP_BUF1 1\n{s_multi}\n")  # exact match to LOC1001 -> deduped in merge
+
+            with gzip.open(raw_ars, "wt", encoding="utf-8") as fh:
+                fh.write(">NP_1 ankyrin gene\n")
+                fh.write(">XP_1 ankyrin gene isoform X1\n")
+                fh.write(">XP_2 LOW QUALITY PROTEIN: bad gene\n")
+                fh.write(">XP_3 endogenous retrovirus group K\n")
+            with gzip.open(raw_ind, "wt", encoding="utf-8") as fh:
+                fh.write(">XP_IND1 ankyrin gene\n")
+                fh.write(">XP_IND2 novel immune factor\n")
+                fh.write(">XP_IND3 butyrophilin-like protein\n")
+                fh.write(">XP_IND4 uncharacterized protein LOC1002\n")
+            with gzip.open(gtf_ars, "wt", encoding="utf-8") as fh:
+                fh.write('1\tRefSeq\tCDS\t10\t50\t.\t+\t0\tgene_id "ANKGENE"; protein_id "NP_1";\n')
+                fh.write('1\tRefSeq\tCDS\t100\t160\t.\t+\t0\tgene_id "ANKGENE"; protein_id "NP_1";\n')
+
+            merged_faa = os.path.join(tmp, "merged.faa.gz")
+            prov_tsv = os.path.join(tmp, "prov.tsv")
+            qc_tsv = os.path.join(tmp, "merge_qc.tsv")
+            subprocess.run([
+                sys.executable, os.path.join(SCRIPTS_DIR, "pangene_prepare_panproteome.py"), "merge",
+                "--inputs", f"ARS_Ref:1:{ars_ref}",
+                "--inputs", f"ARS_Ens:2:{ars_ens}",
+                "--inputs", f"Ind_Ref:3:{ind_ref}",
+                "--inputs", f"Buf_Ref:4:{buf_ref}",
+                "--raw-pep", f"ARS_Ref:{raw_ars}",
+                "--raw-pep", f"Ind_Ref:{raw_ind}",
+                "--gtf", f"ARS_Ref:{gtf_ars}",
+                "--isoform-mode", "match_anchor",
+                "--anchor-max-priority", "2",
+                "--dedup-anchor-symbols",
+                "--out-faa", merged_faa,
+                "--out-provenance", prov_tsv,
+                "--out-qc-tsv", qc_tsv,
+            ], check=True)
+
+            with gzip.open(merged_faa, "rt", encoding="utf-8") as fh:
+                kept_toks = [l[1:].split()[0] for l in fh if l.startswith(">")]
+            self.assertEqual(
+                set(kept_toks),
+                {"ANKGENE:NP_1", "BADLQP:ENSBTAP2", "INDNOVEL:XP_IND2", "LOC1001:XP_IND3", "LOC1002:XP_IND4"},
+            )
+            with open(prov_tsv, "r", encoding="utf-8") as fh:
+                prov = {r["protein_header"]: r for r in csv.DictReader(fh, delimiter="\t")}
+            self.assertEqual(prov["ANKGENE:NP_1"]["n_exons"], "2")
+            self.assertEqual(prov["BADLQP:XP_2"]["drop_reason"], "lqp_or_partial")
+            self.assertEqual(prov["LOC999:XP_3"]["drop_reason"], "te_or_erv")
+            self.assertEqual(prov["ANKGENE:ENSBTAP1"]["drop_reason"], "anchor_symbol_covered")
+
+            # Simulate CD-HIT where Ind_Ref longer protein sits alongside ARS_Ref protein in Cluster 0
+            # and verify --prefer-priority-rep-seq restores ARS_Ref's shorter NP_1 sequence + '*' marker
+            in_raw_faa = os.path.join(tmp, "cdhit.raw.faa")
+            in_clstr = os.path.join(tmp, "cdhit.raw.faa.clstr")
+            with open(in_raw_faa, "w", encoding="utf-8") as fh:
+                fh.write(f">INDNOVEL:XP_IND2\n{s80}\n")  # suppose CD-HIT picked longer Ind seq as rep
+                fh.write(f">BADLQP:ENSBTAP2\n{s_ens_only}\n")
+                fh.write(f">LOC1001:XP_IND3\n{s_multi}\n")
+                fh.write(f">LOC1002:XP_IND4\n{s_single}\n")
+            with open(in_clstr, "w", encoding="utf-8") as fh:
+                fh.write(">Cluster 0\n")
+                fh.write("0\t80aa, >INDNOVEL:XP_IND2... *\n")
+                fh.write("1\t60aa, >ANKGENE:NP_1... at 95.00%\n")
+                fh.write(">Cluster 1\n")
+                fh.write("0\t60aa, >BADLQP:ENSBTAP2... *\n")
+                fh.write(">Cluster 2\n")
+                fh.write("0\t60aa, >LOC1001:XP_IND3... *\n")
+                fh.write(">Cluster 3\n")
+                fh.write("0\t60aa, >LOC1002:XP_IND4... *\n")
+
+            # Note: use synthetic Cluster 0 testing seq swap (pretend Cluster 2 is Ind+Buf via prov or named INDNOVEL)
+            out_prefix = os.path.join(tmp, "pan.pep.clustered")
+            subprocess.run([
+                sys.executable, os.path.join(SCRIPTS_DIR, "pangene_prepare_panproteome.py"), "relabel",
+                "--in-faa", in_raw_faa,
+                "--in-clstr", in_clstr,
+                "--all-faa", merged_faa,
+                "--prefer-priority-rep-seq",
+                "--anchor-max-priority", "2",
+                "--provenance", prov_tsv,
+                "--out-faa", f"{out_prefix}.faa",
+                "--out-clstr", f"{out_prefix}.clstr",
+                "--out-catalog", f"{out_prefix}.catalog.tsv",
+                "--out-tier-prefix", out_prefix,
+                "--out-qc-json", f"{out_prefix}.qc.json",
+                "--out-splits-tsv", f"{out_prefix}.splits.tsv",
+            ], check=True)
+
+            # Cluster 0 had prio=1 (ANKGENE:NP_1) + prio=3 (INDNOVEL:XP_IND2) -> seq_rep becomes ANKGENE:NP_1 (60aa = s60)!
+            with open(f"{out_prefix}.faa", "r", encoding="utf-8") as fh:
+                faa_seqs = {}
+                cur = None
+                for l in fh:
+                    if l.startswith(">"):
+                        cur = l[1:].split()[0]
+                        faa_seqs[cur] = []
+                    else:
+                        faa_seqs[cur].append(l.strip())
+                faa_seqs = {k: "".join(v) for k, v in faa_seqs.items()}
+            self.assertEqual(faa_seqs["ANKGENE:NP_1"], s60)
+
+            with open(f"{out_prefix}.clstr", "r", encoding="utf-8") as fh:
+                clstr_txt = fh.read()
+            self.assertIn(">ANKGENE:NP_1... *", clstr_txt)
+            self.assertNotIn(">INDNOVEL:XP_IND2... *", clstr_txt)
+
+            with open(f"{out_prefix}.tier_core.ids", encoding="utf-8") as fh:
+                core_ids = set(fh.read().splitlines())
+            with open(f"{out_prefix}.tier_curated.ids", encoding="utf-8") as fh:
+                cur_ids = set(fh.read().splitlines())
+            with open(f"{out_prefix}.tier_inclusive.ids", encoding="utf-8") as fh:
+                inc_ids = set(fh.read().splitlines())
+            self.assertEqual(core_ids, {"ANKGENE:NP_1", "BADLQP:ENSBTAP2"})
+            # LOC1001:XP_IND3 is single-source in kept (Buf dup dropped in merge), so here curated == core unless multi-src or named
+            self.assertTrue(core_ids.issubset(cur_ids))
+            self.assertTrue(cur_ids.issubset(inc_ids))
+            self.assertEqual(inc_ids, {"ANKGENE:NP_1", "BADLQP:ENSBTAP2", "LOC1001:XP_IND3", "LOC1002:XP_IND4"})
+
+            # Test pangene_filter_paf.py
+            paf_gz = os.path.join(tmp, "SAMPLE1.paf.gz")
+            with gzip.open(paf_gz, "wt", encoding="utf-8") as fh:
+                fh.write("ANKGENE:NP_1\t60\t0\t60\t+\t1\t1000\t0\t180\t60\t60\t60\n")
+                fh.write("BADLQP:ENSBTAP2\t60\t0\t60\t+\t1\t1000\t200\t380\t60\t60\t60\n")
+                fh.write("LOC1002:XP_IND4\t60\t0\t60\t+\t2\t1000\t0\t180\t60\t60\t60\n")
+            excl = os.path.join(tmp, "excl.txt")
+            with open(excl, "w", encoding="utf-8") as fh:
+                fh.write("BADLQP\n")
+            fdir = os.path.join(tmp, "filtered")
+            written = pangene_filter_paf.filter_pafs(
+                [paf_gz],
+                allowed_ids=core_ids,
+                excluded_genes={"BADLQP"},
+                outdir=fdir,
+                use_gzip=False,
+            )
+            self.assertEqual(len(written), 1)
+            with open(written[0], encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertTrue(lines[0].startswith("ANKGENE:NP_1\t"))
 
     def test_validate_paf_intron_and_retrocopy(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -396,7 +577,7 @@ class TestPangenePipeline(unittest.TestCase):
 
     def test_euler_slurm_rules_and_syntax(self):
         # Compile all python scripts cleanly
-        for name in ("pangene_prepare_panproteome.py", "pangene_analyze_gfa.py", "pangene_validate_paf.py"):
+        for name in ("pangene_prepare_panproteome.py", "pangene_analyze_gfa.py", "pangene_validate_paf.py", "pangene_filter_paf.py"):
             py_compile.compile(os.path.join(SCRIPTS_DIR, name), doraise=True)
 
         # Ensure pangene.smk uses mem_mb_per_cpu and never per-node mem_mb or --mem
@@ -407,6 +588,8 @@ class TestPangenePipeline(unittest.TestCase):
         self.assertIn("mem_mb_per_cpu=", smk)
         self.assertIn("-aL {params.cov_long}", smk)
         self.assertIn("pangene_lineage_analysis", smk)
+        self.assertIn("pangene_tiered", smk)
+        self.assertIn("pangene_lineage_analysis_tiered", smk)
 
 
 if __name__ == "__main__":

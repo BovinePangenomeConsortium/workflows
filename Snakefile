@@ -32,6 +32,7 @@ wildcard_constraints:
         + list(config.get("panproteomes", {}).keys())
     ),
     clustered=r"unclustered|clustered(?:_c\d+)?",
+    tier=r"core|curated|inclusive",
     outs=r"\d+",
 
 

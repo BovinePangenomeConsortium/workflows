@@ -6,19 +6,19 @@ references:
   ARS_UCD2.0: "data/ARS.fa"
 
 peptides:
-  ARS_UCD2.0_Ensembl:
-    source: "Ensembl"
-    canonical: true
-    proteins: "https://ftp.ensembl.org/pub/release-115/fasta/bos_taurus/pep/Bos_taurus.ARS-UCD2.0.pep.all.fa.gz"
-    GTF: "https://ftp.ensembl.org/pub/release-115/gtf/bos_taurus/Bos_taurus.ARS-UCD2.0.115.gtf.gz"
-    self_fasta: "data/assemblies/85D7A68E_0.fa.gz"
-
   ARS_UCD2.0_RefSeq:
     source: "RefSeq"
     canonical: false
     proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/002/263/795/GCF_002263795.3_ARS-UCD2.0/GCF_002263795.3_ARS-UCD2.0_protein.faa.gz"
     GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/002/263/795/GCF_002263795.3_ARS-UCD2.0/GCF_002263795.3_ARS-UCD2.0_genomic.gtf.gz"
     chrom_alias: "https://hgdownload.soe.ucsc.edu/hubs/GCF/002/263/795/GCF_002263795.3/GCF_002263795.3.chromAlias.txt"
+    self_fasta: "data/assemblies/85D7A68E_0.fa.gz"
+
+  ARS_UCD2.0_Ensembl:
+    source: "Ensembl"
+    canonical: true
+    proteins: "https://ftp.ensembl.org/pub/release-115/fasta/bos_taurus/pep/Bos_taurus.ARS-UCD2.0.pep.all.fa.gz"
+    GTF: "https://ftp.ensembl.org/pub/release-115/gtf/bos_taurus/Bos_taurus.ARS-UCD2.0.115.gtf.gz"
     self_fasta: "data/assemblies/85D7A68E_0.fa.gz"
 
   Tharparkar_RefSeq:
@@ -34,18 +34,11 @@ peptides:
     proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/055/505/025/GCF_055505025.1_Bosgru_T2T1.0/GCF_055505025.1_Bosgru_T2T1.0_protein.faa.gz"
     GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/055/505/025/GCF_055505025.1_Bosgru_T2T1.0/GCF_055505025.1_Bosgru_T2T1.0_genomic.gtf.gz"
 
-  WildYak_RefSeq:
-    source: "RefSeq"
-    canonical: false
-    proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/027/580/195/GCF_027580195.1_NWIPB_WYAK_1.1/GCF_027580195.1_NWIPB_WYAK_1.1_protein.faa.gz"
-    GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/027/580/195/GCF_027580195.1_NWIPB_WYAK_1.1/GCF_027580195.1_NWIPB_WYAK_1.1_genomic.gtf.gz"
-    self_fasta: "data/assemblies/E9520DBA_1.fa.gz"
-
   Banteng_RefSeq:
     source: "RefSeq"
     canonical: false
     proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/032/452/875/GCF_032452875.1_ARS-OSU_banteng_1.0/GCF_032452875.1_ARS-OSU_banteng_1.0_protein.faa.gz"
-    GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/032452875.1_ARS-OSU_banteng_1.0/GCF_032452875.1_ARS-OSU_banteng_1.0_genomic.gtf.gz"
+    GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/032/452/875/GCF_032452875.1_ARS-OSU_banteng_1.0/GCF_032452875.1_ARS-OSU_banteng_1.0_genomic.gtf.gz"
     self_fasta: "data/assemblies/B9916A3E_0.fa.gz"
 
   RiverBuffalo_RefSeq:
@@ -60,53 +53,61 @@ peptides:
     proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/029/407/905/GCF_029407905.1_PCC_UOA_SB_1v2/GCF_029407905.1_PCC_UOA_SB_1v2_protein.faa.gz"
     GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/029/407/905/GCF_029407905.1_PCC_UOA_SB_1v2/GCF_029407905.1_PCC_UOA_SB_1v2_genomic.gtf.gz"
 
+  # Optional: excluded from default panproteomes due to high LOW QUALITY PROTEIN rate (8.8%) and
+  # full coverage by Bosgru_T2T_RefSeq:
+  # WildYak_RefSeq:
+  #   source: "RefSeq"
+  #   canonical: false
+  #   proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/027/580/195/GCF_027580195.1_NWIPB_WYAK_1.1/GCF_027580195.1_NWIPB_WYAK_1.1_protein.faa.gz"
+  #   GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/027/580/195/GCF_027580195.1_NWIPB_WYAK_1.1/GCF_027580195.1_NWIPB_WYAK_1.1_genomic.gtf.gz"
+  #   self_fasta: "data/assemblies/E9520DBA_1.fa.gz"
+
 panproteomes:
   Bos_PanProteome:
     sources:
-      ARS_UCD2.0_Ensembl:
-        priority: 1
       ARS_UCD2.0_RefSeq:
+        priority: 1
+      ARS_UCD2.0_Ensembl:
         priority: 2
       Tharparkar_RefSeq:
         priority: 3
       Bosgru_T2T_RefSeq:
         priority: 4
-      WildYak_RefSeq:
-        priority: 5
       Banteng_RefSeq:
-        priority: 6
+        priority: 5
 
   Bovinae_PanProteome:
     sources:
-      ARS_UCD2.0_Ensembl:
-        priority: 1
       ARS_UCD2.0_RefSeq:
+        priority: 1
+      ARS_UCD2.0_Ensembl:
         priority: 2
       Tharparkar_RefSeq:
         priority: 3
       Bosgru_T2T_RefSeq:
         priority: 4
-      WildYak_RefSeq:
-        priority: 5
       Banteng_RefSeq:
-        priority: 6
+        priority: 5
       RiverBuffalo_RefSeq:
-        priority: 7
+        priority: 6
       SwampBuffalo_RefSeq:
-        priority: 8
+        priority: 7
 
 pangene:
-  # Bidirectional CD-HIT coverage prevents short fragments from absorbing full-length multi-domain genes
+  # Bidirectional CD-HIT coverage with wide alignment band (-b 200) for eukaryotic exon variation
   cdhit_identity: 0.90
   cdhit_cov_short: 0.80
   cdhit_cov_long: 0.80
+  cdhit_bandwidth: 200
 
-  # Proteome hygiene and within-source isoform collapsing
-  isoform_mode: "longest"
+  # Anchor-first proteome hygiene, isoform matching, and same-symbol deduplication
+  isoform_mode: "match_anchor"
+  anchor_max_priority: 2
+  dedup_anchor_symbols: true
   min_aa: 50
   max_x_frac: 0.05
 
-  # Self-alignment QC filtering before pan-proteome merging (run on Euler or bypass locally with skip_self_qc=True)
+  # Self-alignment QC filtering before pan-proteome merging (run on Euler or bypass locally with --config skip_self_qc=True)
   self_qc_filter: true
   self_qc_max_fs: 0
   self_qc_max_st: 0
