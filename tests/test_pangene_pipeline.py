@@ -575,6 +575,66 @@ class TestPangenePipeline(unittest.TestCase):
             self.assertIn("CDC6", lfs)
             self.assertEqual(lfs["CDC6"]["high_disrupt"], "4/4 (1.00)")
 
+    def test_analyze_gfa_data_ingest_tsv_and_qc_tsv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gfa_path = os.path.join(tmp, "ingest.gfa")
+            asm_tsv = os.path.join(tmp, "assemblies.tsv")
+            qc_tsv = os.path.join(tmp, "BPC_metadata_with_QC.All.tsv")
+
+            # 4 Taurine (2 males without Chr X walk, 2 females with Chr X) + 4 Indicine females
+            rows = [
+                ("REF", "0", "F", "Bos taurus", "Taurine", "Hereford", "All;Bovinae_n1", "Y", "0.99", "0.99", "60"),
+                ("TAU1", "0", "F", "Bos taurus", "Taurine", "Jersey", "All;Bovinae_n1", "", "0.99", "0.95", "60"),
+                ("TAUM1", "0", "M", "Bos taurus", "Taurine", "Angus", "All;Bovinae_n1", "", "0.99", "0.01", "60"),
+                ("TAUM2", "0", "M", "Bos taurus", "Taurine", "Angus", "All;Bovinae_n1", "", "0.99", "0.01", "60"),
+                ("IND1", "0", "F", "Bos taurus", "Indicine", "Gyr", "All;Bovinae_n1", "", "0.99", "0.95", "60"),
+                ("IND2", "0", "F", "Bos taurus", "Indicine", "Gyr", "All;Bovinae_n1", "", "0.99", "0.95", "60"),
+                ("IND3", "0", "F", "Bos taurus", "Indicine", "Nelore", "All;Bovinae_n1", "", "0.99", "0.95", "60"),
+                ("IND4", "0", "F", "Bos taurus", "Indicine", "Sahiwal", "All;Bovinae_n1", "", "0.99", "0.95", "60"),
+            ]
+
+            with open(asm_tsv, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh, delimiter="\t")
+                w.writerow(["animal_id", "haplotype", "sex", "species", "subspecies", "breed", "graphs", "reference_annotation"])
+                for aid, hap, sex, sp, sub, br, gr, ref_ann, *_ in rows:
+                    w.writerow([aid, hap, sex, sp, sub, br, gr, ref_ann])
+
+            with open(qc_tsv, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh, delimiter="\t")
+                w.writerow(["sample", "animal_id", "haplotype", "sex", "species", "subspecies", "breed", "graphs", "autosomes covered", "X covered", "NG50", "SNPs", "InDels"])
+                for aid, hap, sex, sp, sub, br, gr, _, ac, xc, ng in rows:
+                    w.writerow([f"{aid}_{hap}", aid, hap, sex, sp, sub, br, gr, ac, xc, ng, "5000000", "900000"])
+
+            with open(gfa_path, "w", encoding="utf-8") as fh:
+                for g in ("FL1", "SKIDA1", "FL2", "XGENE"):
+                    fh.write(f"S\t{g}\t*\tLN:i:300\tng:i:8\tnc:i:8\tc1:i:8\tc2:i:0\tpp:Z:{g}:P1\n")
+                for aid, hap, sex, sp, sub, *_ in rows:
+                    walk = ">FL1>FL2" if sub == "Indicine" else ">FL1>SKIDA1>FL2"
+                    lf = "0,0" if sub == "Indicine" else "0,0,0"
+                    fh.write(f"W\t{aid}\t{hap}\t1\t1\t3000\t{walk}\tlf:B:i,{lf}\n")
+                    if sex != "M":
+                        fh.write(f"W\t{aid}\t{hap}\tX\t1\t1000\t>XGENE\tlf:B:i,0\n")
+
+            out_asm = os.path.join(tmp, "out_asm")
+            sum_asm = pangene_analyze_gfa.analyze_gfa(gfa_path, asm_tsv, out_asm, ref_sample="REF_0")
+            self.assertEqual(sum_asm["n_annotated_samples"], 8)
+            with open(os.path.join(out_asm, "lineage_sample_table.tsv"), encoding="utf-8") as fh:
+                st_asm = {r["sample_id"]: r for r in csv.DictReader(fh, delimiter="\t")}
+            self.assertEqual(st_asm["TAUM1_0"]["is_X_bearing"], "0")
+            self.assertEqual(st_asm["TAU1_0"]["is_X_bearing"], "1")
+            with open(os.path.join(out_asm, "top_pav_deletions.tsv"), encoding="utf-8") as fh:
+                pav_asm = {r["gene"]: r for r in csv.DictReader(fh, delimiter="\t")}
+            self.assertNotIn("XGENE", pav_asm)
+            self.assertIn("SKIDA1", pav_asm)
+
+            out_qc = os.path.join(tmp, "out_qc")
+            sum_qc = pangene_analyze_gfa.analyze_gfa(gfa_path, qc_tsv, out_qc, ref_sample="REF_0")
+            self.assertEqual(sum_qc["n_annotated_samples"], 8)
+            with open(os.path.join(out_qc, "top_pav_deletions.tsv"), encoding="utf-8") as fh:
+                pav_qc = {r["gene"]: r for r in csv.DictReader(fh, delimiter="\t")}
+            self.assertNotIn("XGENE", pav_qc)
+            self.assertIn("SKIDA1", pav_qc)
+
     def test_euler_slurm_rules_and_syntax(self):
         # Compile all python scripts cleanly
         for name in ("pangene_prepare_panproteome.py", "pangene_analyze_gfa.py", "pangene_validate_paf.py", "pangene_filter_paf.py"):

@@ -397,7 +397,7 @@ pangene.js call -p -s {input.gfa} > {output}
 rule pangene_lineage_analysis:
     input:
         gfa=rules.pangene.output["gfa"],
-        metadata=config["metadata"],
+        metadata=lambda wildcards: pangene_cfg("metadata", config["metadata"]),
         catalog=lambda wildcards: (
             f"analyses/pangene/peptides/{wildcards.peptides}.pep.{wildcards.clustered}.catalog.tsv"
             if wildcards.clustered != "unclustered"
@@ -495,7 +495,7 @@ pangene.js call -p -s {input.gfa} > {output}
 rule pangene_lineage_analysis_tiered:
     input:
         gfa=rules.pangene_tiered.output["gfa"],
-        metadata=config["metadata"],
+        metadata=lambda wildcards: pangene_cfg("metadata", config["metadata"]),
         catalog="analyses/pangene/peptides/{peptides}.pep.{clustered}.tier_{tier}.catalog.tsv",
         pca=lambda wildcards: (
             pangene_cfg("pca") if pangene_cfg("pca") else []

@@ -155,6 +155,48 @@ def assign_lineage(r: dict, pc: List[float], has_pca: bool) -> str:
     return (sp or sub or "Unknown").replace(" ", "_")
 
 
+def _first_nonempty(row: dict, *keys: str) -> str:
+    for k in keys:
+        if k in row and row[k] is not None:
+            v = str(row[k]).strip()
+            if v != "":
+                return v
+    return ""
+
+
+def load_metadata_table(path: str) -> Dict[str, dict]:
+    """Load legacy BPC_assemblies.csv, data_ingest assemblies.tsv, or BPC_metadata_with_QC TSV."""
+    meta: Dict[str, dict] = {}
+    with open(path, encoding="utf-8-sig") as f:
+        first_line = f.readline()
+        if not first_line:
+            return meta
+        f.seek(0)
+        delim = "\t" if "\t" in first_line else ","
+        for r in csv.DictReader(f, delimiter=delim):
+            aid = _first_nonempty(r, "Animal ID", "animal_id")
+            hap = _first_nonempty(r, "Haplotype", "haplotype")
+            sid = _first_nonempty(r, "sample", "Filename") or f"{aid}_{hap}"
+            norm = {
+                **r,
+                "Animal ID": aid,
+                "Haplotype": hap,
+                "Sex": _first_nonempty(r, "Sex", "sex"),
+                "Species": _first_nonempty(r, "Species", "species"),
+                "Subspecies": _first_nonempty(r, "Subspecies", "subspecies"),
+                "Breed": _first_nonempty(r, "Breed", "breed"),
+                "Graphs": _first_nonempty(r, "Graphs", "graphs"),
+                "Reference annotation": _first_nonempty(r, "Reference annotation", "reference_annotation"),
+                "X covered": _first_nonempty(r, "X covered", "x_covered"),
+                "autosomes covered": _first_nonempty(r, "autosomes covered", "autosomes_covered"),
+                "NG50": _first_nonempty(r, "NG50", "ng50"),
+                "SNPs": _first_nonempty(r, "SNPs", "snps"),
+                "InDels": _first_nonempty(r, "InDels", "indels"),
+            }
+            meta[sid] = norm
+    return meta
+
+
 def write_tsv(path: str, rows: List[dict], columns: Optional[List[str]] = None) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     if not rows:
@@ -191,11 +233,7 @@ def analyze_gfa(
     os.makedirs(outdir, exist_ok=True)
 
     # 1. Load metadata, optional grouping map, optional PCA, optional cluster catalog
-    meta: Dict[str, dict] = {}
-    with open(metadata_path, encoding="utf-8-sig") as f:
-        for r in csv.DictReader(f):
-            sid = f"{r['Animal ID']}_{r['Haplotype']}"
-            meta[sid] = r
+    meta = load_metadata_table(metadata_path)
 
     fn2sid: Dict[str, str] = {}
     if grouping_map_path and os.path.exists(grouping_map_path):
@@ -233,6 +271,7 @@ def analyze_gfa(
     walk_counts: Counter = Counter()
     lf_sample_tot: Counter = Counter()
     lf_sample_nz: Counter = Counter()
+    x_genes_by_sample: Counter = Counter()
 
     with open(gfa_path, encoding="utf-8") as f:
         for line in f:
@@ -271,6 +310,8 @@ def analyze_gfa(
                 if lf_list is None:
                     lf_list = [0] * len(tokens)
                 walks_by_sid[sid].append((ctg, start, end, tokens, lf_list))
+                if ctg in {"X", "chrX"}:
+                    x_genes_by_sample[sid] += len(tokens)
                 for (_, g), lfv in zip(tokens, lf_list):
                     cn[g][sid] += 1
                     lf_copies[g][sid].append(lfv)
@@ -293,6 +334,10 @@ def analyze_gfa(
         effective_ref = ann[0] if ann else sorted(gfa_samples)[0]
 
     # Build sample records for annotated GFA haplotypes
+    ref_x_genes = x_genes_by_sample.get(effective_ref, 0)
+    if ref_x_genes == 0 and x_genes_by_sample:
+        ref_x_genes = max(x_genes_by_sample.values())
+
     samples: Dict[str, dict] = {}
     unannotated = sorted(gfa_samples - set(meta.keys()))
     for s in sorted(gfa_samples & set(meta.keys())):
@@ -304,6 +349,10 @@ def analyze_gfa(
         x_cov_str = r.get("X covered", "").strip()
         if x_cov_str != "":
             is_x = 1 if safe_float(x_cov_str) >= 0.70 else 0
+        elif ref_x_genes > 0:
+            x_cov = x_genes_by_sample.get(s, 0) / ref_x_genes
+            x_cov_str = f"{x_cov:.4f}"
+            is_x = 1 if x_cov >= 0.30 else 0
         else:
             is_x = 1
         auto_cov_str = r.get("autosomes covered", "").strip()
