@@ -5,14 +5,14 @@ Clusters per-sample SRF consensus motifs into canonical satellite families using
 circular canonical k-mer containment, orients and rotates all motifs onto a shared
 strand/origin (anchored to verified published reference sequences when available),
 splits families into sequence-identity subfamilies, and emits a unified catalog.
-Implemented using only the Python 3.15+ standard library.
+Implemented using only the Python 3.14+ standard library.
 """
 
 import sys
 
-if sys.version_info < (3, 15):
+if sys.version_info < (3, 14):
     raise SystemExit(
-        f"Python 3.15+ is required (found {sys.version_info.major}.{sys.version_info.minor})."
+        f"Python 3.14+ is required (found {sys.version_info.major}.{sys.version_info.minor})."
     )
 
 import argparse

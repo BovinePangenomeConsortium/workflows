@@ -5,14 +5,14 @@ Works both on pre-existing per-sample `.srf-aln.bed` files (when `--membership`
 from `cluster_srf_motifs.py` is supplied) and on unified-catalog `.bed` files
 directly. Normalizes satellite coverage against exact chromosome and total
 assembly lengths parsed from the assembly `.fai`.
-Implemented using only the Python 3.15+ standard library.
+Implemented using only the Python 3.14+ standard library.
 """
 
 import sys
 
-if sys.version_info < (3, 15):
+if sys.version_info < (3, 14):
     raise SystemExit(
-        f"Python 3.15+ is required (found {sys.version_info.major}.{sys.version_info.minor})."
+        f"Python 3.14+ is required (found {sys.version_info.major}.{sys.version_info.minor})."
     )
 
 import argparse

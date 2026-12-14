@@ -5,14 +5,14 @@ Because KMC stores canonical k-mers, selecting a single deterministic motif
 offset pair `(off_fwd, off_rc)` where `off_rc = k_len - off_fwd - motif_len`
 ensures each assembled BTSAT1 monomer copy maps to at most one canonical
 k-mer in `.kmc.txt`, avoiding ~120x double-counting across sliding windows.
-Implemented using only the Python 3.15+ standard library.
+Implemented using only the Python 3.14+ standard library.
 """
 
 import sys
 
-if sys.version_info < (3, 15):
+if sys.version_info < (3, 14):
     raise SystemExit(
-        f"Python 3.15+ is required (found {sys.version_info.major}.{sys.version_info.minor})."
+        f"Python 3.14+ is required (found {sys.version_info.major}.{sys.version_info.minor})."
     )
 
 import argparse
@@ -21,6 +21,7 @@ import io
 from compression import gzip, zstd
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 _RC_TRANS = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 
@@ -58,7 +59,7 @@ def open_text(path: Path, *, newline: str | None = None) -> io.TextIOBase:
 
 def check_kmc(kmc_path: Path, sample: str, output_path: Path) -> None:
     stats: dict[str, MotifStats] = {name: MotifStats() for name, _ in _MOTIFS}
-    rc_motifs = frozendict(
+    rc_motifs = MappingProxyType(
         {name: (seq, revcomp(seq), len(seq)) for name, seq in _MOTIFS}
     )
 

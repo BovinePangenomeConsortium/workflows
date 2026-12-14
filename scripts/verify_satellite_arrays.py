@@ -11,14 +11,14 @@ Two subcommands:
     catalog matches vs novel low-copy arrays, and optionally exports novel
     monomer sequences for downstream clustering.
 
-Implemented using only the Python 3.15+ standard library.
+Implemented using only the Python 3.14+ standard library.
 """
 
 import sys
 
-if sys.version_info < (3, 15):
+if sys.version_info < (3, 14):
     raise SystemExit(
-        f"Python 3.15+ is required (found {sys.version_info.major}.{sys.version_info.minor})."
+        f"Python 3.14+ is required (found {sys.version_info.major}.{sys.version_info.minor})."
     )
 
 import argparse

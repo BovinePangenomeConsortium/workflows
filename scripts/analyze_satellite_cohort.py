@@ -3,7 +3,7 @@
 
 Runs identically on Phase 1 (per-sample membership + SRF CSV), Phase 2 (unified catalog
 abundances + BED summaries + assembly verification + de novo X/Y scans + QC/SNP PCA),
-or any future assembly collection. Implemented using only the Python 3.15+ standard library.
+or any future assembly collection. Implemented using only the Python 3.14+ standard library.
 
 Strict privacy default (--privacy-mode): breed names and un-obscured animal labels are
 never emitted into any output table or Markdown report.
@@ -11,9 +11,9 @@ never emitted into any output table or Markdown report.
 
 import sys
 
-if sys.version_info < (3, 15):
+if sys.version_info < (3, 14):
     raise SystemExit(
-        f"Python 3.15+ is required (found {sys.version_info.major}.{sys.version_info.minor})."
+        f"Python 3.14+ is required (found {sys.version_info.major}.{sys.version_info.minor})."
     )
 
 import argparse

@@ -4,14 +4,14 @@
 Uses an optional local `--seed-fasta` when available and fetches any missing
 accessions in a single batched NCBI Entrez `efetch` request, writing canonical
 80-column wrapped FASTA records atomically so interrupted downloads never leave
-truncated outputs. Implemented using only the Python 3.15+ standard library.
+truncated outputs. Implemented using only the Python 3.14+ standard library.
 """
 
 import sys
 
-if sys.version_info < (3, 15):
+if sys.version_info < (3, 14):
     raise SystemExit(
-        f"Python 3.15+ is required (found {sys.version_info.major}.{sys.version_info.minor})."
+        f"Python 3.14+ is required (found {sys.version_info.major}.{sys.version_info.minor})."
     )
 
 import argparse

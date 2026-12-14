@@ -515,7 +515,10 @@ rule verify_satellite_arrays:
         tsv="analyses/satellites/unified/{graph}/{sample}.array_verification.tsv",
     params:
         script=workflow.source_path("../scripts/verify_satellite_arrays.py"),
-    localrule: True
+    threads: 1
+    resources:
+        mem_mb_per_cpu=4000,
+        runtime="30m",
     shell:
         """
 python3 {params.script} verify-bed \

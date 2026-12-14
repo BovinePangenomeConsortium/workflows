@@ -6,14 +6,14 @@ the two-locus diagnostic haplotypes spanning the pos 1019 homopolymer (6A vs 7A)
 and pos 1034 transversion (T vs G), including the recombinant/error controls
 (6A+G and 7A+T). Reports per-chromosome and genome-wide allele counts,
 transition purity, homopolymer error rate, and empirical physical monomer
-spacings (pos[i+1] - pos[i]). Implemented using only the Python 3.15+ standard library.
+spacings (pos[i+1] - pos[i]). Implemented using only the Python 3.14+ standard library.
 """
 
 import sys
 
-if sys.version_info < (3, 15):
+if sys.version_info < (3, 14):
     raise SystemExit(
-        f"Python 3.15+ is required (found {sys.version_info.major}.{sys.version_info.minor})."
+        f"Python 3.14+ is required (found {sys.version_info.major}.{sys.version_info.minor})."
     )
 
 import argparse
@@ -25,9 +25,10 @@ from collections.abc import Iterator
 from compression import gzip, zstd
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 
 _PLACED_CHROMS: frozenset[str] = frozenset(map(str, range(1, 30))) | {"X", "Y", "MT"}
-_COMP = frozendict({"A": "T", "T": "A", "C": "G", "G": "C"})
+_COMP = MappingProxyType({"A": "T", "T": "A", "C": "G", "G": "C"})
 
 # Matches forward GG(A{4,9})CCCCAGGTTCCAAA([ACGT])ACAG or its reverse complement
 _DIAG_RE = re.compile(
