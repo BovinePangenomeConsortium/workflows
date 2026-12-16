@@ -133,19 +133,20 @@ def read_delimited(path: Path) -> list[dict[str, str]]:
         first_line = next((line for line in fin if line.strip()), "")
         if not first_line:
             return []
+        first_line = first_line.lstrip("\ufeff")
         delim = "\t" if "\t" in first_line else ","
         return list(csv.DictReader(chain((first_line,), fin), delimiter=delim))
 
 
 def resolve_sample_id(row: dict[str, str]) -> str | None:
-    for col in ("sample", "Sample", "Filename", "filename", "IID", "#IID"):
-        v = (row.get(col) or "").strip()
-        if v:
-            return v
     aid = (row.get("Animal ID") or "").strip()
     hap = (row.get("Haplotype") or "").strip()
     if aid and hap:
         return f"{aid}_{hap}"
+    for col in ("sample", "Sample", "Filename", "filename", "IID", "#IID"):
+        v = (row.get(col) or "").strip()
+        if v:
+            return v
     return None
 
 
@@ -376,6 +377,7 @@ def load_metadata_and_qc(
 ) -> tuple[dict[str, SampleRecord], int]:
     """Merge metadata, QC_summary, and plink2 eigenvec into sample -> SampleRecord."""
     samples: dict[str, SampleRecord] = {}
+    alias_to_sid: dict[str, str] = {}
 
     def ensure_sample(sid: str) -> SampleRecord:
         rec = samples.get(sid)
@@ -389,6 +391,10 @@ def load_metadata_and_qc(
             sid = resolve_sample_id(row)
             if not sid:
                 continue
+            alias_to_sid[sid] = sid
+            for col in ("Filename", "filename", "sample", "Sample", "IID", "#IID"):
+                if alias := (row.get(col) or "").strip():
+                    alias_to_sid[alias] = sid
             rec = ensure_sample(sid)
             if sex_val := (row.get("Sex") or "").strip():
                 rec.sex = sex_val
@@ -401,9 +407,10 @@ def load_metadata_and_qc(
 
     if qc_path:
         for row in read_delimited(qc_path):
-            sid = resolve_sample_id(row)
-            if not sid:
+            raw_sid = resolve_sample_id(row)
+            if not raw_sid:
                 continue
+            sid = alias_to_sid.get(raw_sid, raw_sid)
             _populate_qc_fields(ensure_sample(sid), row, overwrite=False)
 
     max_snp_pcs = 0
@@ -413,7 +420,7 @@ def load_metadata_and_qc(
             id_col = 0
             pc_cols: list[int] = []
             for raw in fin:
-                line = raw.strip()
+                line = raw.lstrip("\ufeff").strip()
                 if not line:
                     continue
                 toks = line.split()
@@ -448,7 +455,8 @@ def load_metadata_and_qc(
                     header_cols = []
                 if len(toks) <= id_col:
                     continue
-                sid = toks[id_col]
+                raw_sid = toks[id_col]
+                sid = alias_to_sid.get(raw_sid, raw_sid)
                 pcs = [
                     safe_float(toks[i]) if i < len(toks) else float("nan")
                     for i in pc_cols
