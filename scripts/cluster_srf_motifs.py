@@ -615,6 +615,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
             key=lambda sf: sum(records[idx].bp for idx, _ in sf[2]), reverse=True
         )
 
+        accepted_in_family: list[tuple[str, set[str]]] = []
         for sf_num, (sf_rep_idx, sf_rep_rot, sf_members) in enumerate(subfamilies, start=1):
             subfamily_id = f"{family_id}_S{sf_num:02d}"
             sf_rep_rec = records[sf_rep_idx]
@@ -636,8 +637,35 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 ref_id_str = "NA"
 
             sf_total_bp = sum(records[idx].bp for idx, _ in sf_members)
+            sf_max_sample_bp = max(records[idx].bp for idx, _ in sf_members)
             sf_samples = len({records[idx].sample for idx, _ in sf_members})
-            in_catalog = sf_total_bp >= args.min_catalog_bp
+            in_catalog = (
+                sf_total_bp >= args.min_catalog_bp
+                or sf_max_sample_bp >= args.min_single_sample_bp
+            )
+            if in_catalog and args.dedup_multimers and accepted_in_family:
+                cand_k13 = circular_canonical_kmers(sf_rep_rot, 13)
+                cand_len = len(sf_rep_rot)
+                for acc_seq, acc_k13 in accepted_in_family:
+                    acc_len = len(acc_seq)
+                    if acc_len < 200:
+                        continue
+                    for mult in (2, 3):
+                        if abs(cand_len - mult * acc_len) <= 0.03 * (mult * acc_len):
+                            k13_cov = len(cand_k13 & acc_k13) / max(1, min(len(cand_k13), len(acc_k13)))
+                            if k13_cov >= 0.88:
+                                mult_rot, _, _, _ = orient_and_rotate(
+                                    sf_rep_rot, acc_seq * mult, args.k_orient
+                                )
+                                if seq_identity(acc_seq * mult, mult_rot) >= 0.92:
+                                    in_catalog = False
+                                    break
+                    if not in_catalog:
+                        break
+            if in_catalog:
+                accepted_in_family.append(
+                    (sf_rep_rot, circular_canonical_kmers(sf_rep_rot, 13))
+                )
             len_counter = collections.Counter(records[idx].length for idx, _ in sf_members)
             len_str = ",".join(f"{l}:{c}" for l, c in len_counter.most_common(8))
             gc_pct, cpg_oe = calc_gc_cpg(sf_rep_rot)
@@ -954,6 +982,18 @@ def main() -> None:
         type=int,
         default=500000,
         help="Min total bp across samples to include subfamily in catalog FASTA",
+    )
+    parser.add_argument(
+        "--min-single-sample-bp",
+        type=int,
+        default=250000,
+        help="Min bp in any single assembly to retain rare/outgroup subfamilies in catalog",
+    )
+    parser.add_argument(
+        "--dedup-multimers",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Suppress 2x/3x tandem multimer subfamilies of an accepted monomer in the same family",
     )
     args = parser.parse_args()
     run_pipeline(args)

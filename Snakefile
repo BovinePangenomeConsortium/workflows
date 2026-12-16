@@ -85,7 +85,7 @@ rule all:
     input:
         "analyses/QC_summary.All.csv",
         "analyses/QC/PCA/Bovinae.biSNPs.eigenvec",
-        "analyses/satellites/report/Bovinae.interpretation_report.md",
+        "analyses/satellites/results/Bovinae/report/Bovinae.interpretation_report.md",
         "analyses/pangene/Bovinae.ARS_UCD2.0_Ensembl.clustered.tsv",
         "analyses/minigraph/Bovina/L50/mg.gfa",
         "cactus/BosTaurus_n1/graph.gbz",

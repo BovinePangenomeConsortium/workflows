@@ -620,6 +620,70 @@ def run_analysis(args: argparse.Namespace) -> None:
 
     all_samples = sorted(all_samples_set)
 
+    # Pre-load direct FASTA array verification & optional family-merged unified arrays
+    ver_rows = (
+        read_delimited(args.array_verify)
+        if args.array_verify and args.array_verify.exists()
+        else []
+    )
+    ver_tandem_counts: collections.defaultdict[EntityKey, list[int]] = collections.defaultdict(
+        lambda: [0, 0]
+    )
+    _confirmed_statuses = {
+        "CONFIRMED_TANDEM",
+        "CONFIRMED_HOR",
+        "CONFIRMED_SUBREPEAT",
+        "CONFIRMED_TANDEM_SHIFTED",
+    }
+    for vr in ver_rows:
+        st_val = (vr.get("status") or "").strip()
+        is_conf = 1 if st_val in _confirmed_statuses else 0
+        for lvl, kcol in (("family", "family_id"), ("subfamily", "subfamily_id")):
+            eid = (vr.get(kcol) or "").strip()
+            if eid:
+                ver_tandem_counts[(lvl, eid)][0] += is_conf
+                ver_tandem_counts[(lvl, eid)][1] += 1
+
+    fam_merged_stats: dict[str, tuple[int, int, float]] = {}
+    if args.unified_arrays and args.unified_arrays.exists():
+        by_ctg_fam: collections.defaultdict[
+            tuple[str, str, str], list[tuple[int, int, int]]
+        ] = collections.defaultdict(list)
+        with open_text(args.unified_arrays, newline="") as fin:
+            for row in csv.DictReader(fin, delimiter="\t"):
+                fam = (row.get("family_id") or "").strip()
+                cov = safe_int(row.get("covered_bp"))
+                if not fam or cov <= 0:
+                    continue
+                by_ctg_fam[(row["sample"].strip(), row["contig"].strip(), fam)].append(
+                    (safe_int(row.get("contig_start")), safe_int(row.get("contig_end")), cov)
+                )
+        merged_covs_by_fam: collections.defaultdict[str, list[int]] = collections.defaultdict(list)
+        for (_, _, fam), ivs in by_ctg_fam.items():
+            ivs.sort()
+            cur_e, cur_cov = ivs[0][1], ivs[0][2]
+            for s0, e0, cov0 in ivs[1:]:
+                if s0 <= cur_e + 10_000:
+                    cur_e = max(cur_e, e0)
+                    cur_cov += cov0
+                else:
+                    merged_covs_by_fam[fam].append(cur_cov)
+                    cur_e, cur_cov = e0, cov0
+            merged_covs_by_fam[fam].append(cur_cov)
+        for fam, lens in merged_covs_by_fam.items():
+            lens_desc = sorted(lens, reverse=True)
+            tot_c = sum(lens_desc) or 1
+            half_c = tot_c / 2.0
+            acc_c = 0
+            n50_val = lens_desc[-1]
+            for x in lens_desc:
+                acc_c += x
+                if acc_c >= half_c:
+                    n50_val = x
+                    break
+            ge50 = sum(x for x in lens_desc if x >= 50_000) / tot_c
+            fam_merged_stats[fam] = (n50_val, lens_desc[0], ge50)
+
     # 3. Parse chrom_summary.tsv if supplied
     chrom_stats: collections.defaultdict[EntityKey, ChromAggStats] = (
         collections.defaultdict(ChromAggStats)
@@ -1004,7 +1068,23 @@ def run_analysis(args: argparse.Namespace) -> None:
                 else "UNPLACED_SHORT"
             )
         elif w_ge < 0.15 and med_n50 < args.min_tandem_n50:
-            aclass = "DISPERSED_OR_TE_LIKE"
+            merged_ok = False
+            if lvl == "family" and eid in fam_merged_stats:
+                m_n50, _, m_ge50 = fam_merged_stats[eid]
+                merged_ok = m_ge50 >= 0.25 or m_n50 >= args.min_tandem_n50
+            v_conf, v_tot = ver_tandem_counts.get((lvl, eid), (0, 0))
+            ver_ok = v_tot >= 5 and (v_conf / v_tot) >= 0.80
+            if merged_ok or ver_ok:
+                if sex_plc_frac >= 0.80:
+                    aclass = "TANDEM_SEX_INTERNAL"
+                elif f_prox + f_dist >= 0.50:
+                    aclass = "TANDEM_CENTROMERIC_TIP"
+                elif (f_peri + f_deep >= 0.40) or (f_prox + f_peri + f_deep >= 0.70):
+                    aclass = "TANDEM_PERICENTROMERIC"
+                else:
+                    aclass = "TANDEM_HOR_VERIFIED"
+            else:
+                aclass = "DISPERSED_OR_TE_LIKE"
         elif sex_plc_frac >= 0.80:
             aclass = "TANDEM_SEX_INTERNAL"
         elif f_prox + f_dist >= 0.50:
@@ -1381,22 +1461,29 @@ def run_analysis(args: argparse.Namespace) -> None:
             and meta[s].genome_size_gb >= args.high_completeness_gb
         ]
     )
+    bovinae_meaningful_samples = [
+        s for s in all_samples if sample_sat_bp.get(s, 0) >= 10_000_000
+    ]
 
-    for subset_name, slist in (("all", pca_all_samples), ("high_completeness", pca_hi_samples)):
+    for subset_name, slist, feat_src in (
+        ("all", pca_all_samples, sub_bp),
+        ("high_completeness", pca_hi_samples, sub_bp),
+        ("bovinae_meaningful", bovinae_meaningful_samples, fam_bp),
+    ):
         if len(slist) < 6:
             continue
         feat_cnt: collections.Counter[str] = collections.Counter()
         for s in slist:
-            for sub, smap in sub_bp.items():
+            for ft, smap in feat_src.items():
                 if smap.get(s, 0) > 0:
-                    feat_cnt[sub] += 1
+                    feat_cnt[ft] += 1
         feats = [
-            sub
-            for sub, _ in sorted(
+            ft
+            for ft, _ in sorted(
                 [
-                    (sub, sum(sub_bp[sub].get(s, 0) for s in slist))
-                    for sub, c in feat_cnt.items()
-                    if c >= args.min_samples_pca
+                    (ft, sum(feat_src[ft].get(s, 0) for s in slist))
+                    for ft, c in feat_cnt.items()
+                    if c >= min(args.min_samples_pca, 3 if subset_name == "bovinae_meaningful" else args.min_samples_pca)
                 ],
                 key=lambda x: -x[1],
             )[: args.max_pca_features]
@@ -1408,7 +1495,7 @@ def run_analysis(args: argparse.Namespace) -> None:
         x_mat = [
             [
                 math.log10(
-                    1.0 + 1e6 * sub_bp[ft].get(s, 0) / max(1, sample_sat_bp.get(s, 0))
+                    1.0 + 1e6 * feat_src[ft].get(s, 0) / max(1, sample_sat_bp.get(s, 0))
                 )
                 for ft in feats
             ]
@@ -1580,11 +1667,6 @@ def run_analysis(args: argparse.Namespace) -> None:
         w.writerows(pca_loadings_rows)
 
     # 9. Parse optional biological verification, XY scan, and BTSAT1 tables for executive report
-    ver_rows = (
-        read_delimited(args.array_verify)
-        if args.array_verify and args.array_verify.exists()
-        else []
-    )
     xy_rows = (
         read_delimited(args.xy_tandems)
         if args.xy_tandems and args.xy_tandems.exists()
@@ -1600,6 +1682,85 @@ def run_analysis(args: argparse.Namespace) -> None:
         if args.btsat1_kmc and args.btsat1_kmc.exists()
         else []
     )
+
+    # 9b. Output 7: Pan-Bovinae turnover across all clades (Bovini + Bubalus)
+    def clade_of(s: str) -> str:
+        rec = meta.get(s)
+        if not rec:
+            return "Unknown"
+        sp = rec.species
+        if sp in _BOS_TAURUS_GROUP:
+            if math.isnan(rec.snps):
+                return "Bos_unknown"
+            if rec.snps < b1:
+                return "Taurine"
+            if rec.snps < b2:
+                return "Admixed"
+            return "Indicine"
+        if "Bison" in sp:
+            return "Bison"
+        if sp in ("Bos grunniens", "Bos mutus"):
+            return "Yak"
+        if sp in ("Bos gaurus", "Bos frontalis", "Bos javanicus"):
+            return "Bibos"
+        if "Bubalus" in sp:
+            return "Bubalus"
+        return sp
+
+    clade_order = ("Taurine", "Admixed", "Indicine", "Bison", "Bibos", "Yak", "Bubalus")
+    clade_pools: dict[str, list[str]] = {c: [] for c in clade_order}
+    for s in all_samples:
+        c = clade_of(s)
+        if c in clade_pools:
+            clade_pools[c].append(s)
+
+    turnover_rows: list[dict[str, str]] = []
+    for fam in sorted(fam_bp, key=lambda f: -sum(fam_bp[f].values())):
+        smap = fam_bp[fam]
+        info = entity_info.get(("family", fam))
+        n_car = sum(1 for v in smap.values() if v > 0)
+        if n_car < 2:
+            continue
+        meds: dict[str, float] = {}
+        prevs: dict[str, float] = {}
+        for c in clade_order:
+            pool = clade_pools[c]
+            meds[c] = statistics.median(smap.get(s, 0) / 1e6 for s in pool) if pool else 0.0
+            prevs[c] = sum(1 for s in pool if smap.get(s, 0) > 0) / max(1, len(pool))
+        out_nonbub_max = max(meds["Bison"], meds["Bibos"], meds["Yak"])
+        if meds["Bubalus"] >= 0.2 and meds["Taurine"] < 0.01 and meds["Indicine"] < 0.01 and out_nonbub_max < 0.01:
+            pol = "BUBALUS_EXCLUSIVE"
+        elif out_nonbub_max >= 0.12 and meds["Indicine"] >= 0.4 and meds["Taurine"] < 0.5 * out_nonbub_max:
+            pol = "ANCESTRAL_BOVINI_TAURINE_CONTRACTED"
+        elif meds["Taurine"] >= 2.0 * max(0.5, meds["Indicine"]) and meds["Bison"] < 2.0:
+            pol = "TAURINE_EXPANDED_BISON_LOW"
+        elif meds["Yak"] >= 2.0 and meds["Taurine"] < 0.5:
+            pol = "YAK_OR_OUTGROUP_EXPANDED"
+        elif min(meds["Taurine"], meds["Indicine"], meds["Bison"]) >= 5.0:
+            pol = "CONSERVED_BOVINI_CORE"
+        else:
+            pol = "LINEAGE_MODULATED"
+        row_d: dict[str, str] = {
+            "level": "family",
+            "id": fam,
+            "ref_name": info.ref_name if info else "unannotated",
+            "total_mb": f"{sum(smap.values()) / 1e6:.2f}",
+            "n_carriers": str(n_car),
+            "polarity": pol,
+        }
+        for c in clade_order:
+            row_d[f"{c}_med_mb"] = f"{meds[c]:.3f}"
+            row_d[f"{c}_prev"] = f"{sum(1 for s in clade_pools[c] if smap.get(s, 0) > 0)}/{len(clade_pools[c])}"
+        turnover_rows.append(row_d)
+
+    bov_tsv = args.out_dir / f"{args.prefix}.bovinae_turnover.tsv"
+    if turnover_rows:
+        with bov_tsv.open("w", encoding="utf-8", newline="") as fout:
+            w = csv.DictWriter(fout, fieldnames=list(turnover_rows[0].keys()), delimiter="\t")
+            w.writeheader()
+            w.writerows(turnover_rows)
+    else:
+        bov_tsv.write_text("level\tid\tref_name\ttotal_mb\tn_carriers\tpolarity\n", encoding="utf-8")
 
     # 10. Output 6: interpretation_report.md (strictly anonymized — NO breed names)
     report_path = args.out_dir / f"{args.prefix}.interpretation_report.md"
@@ -1753,12 +1914,13 @@ def run_analysis(args: argparse.Namespace) -> None:
 
     lines.append("## 5. Label-Free Satellite PCA & Lineage Turnover\n")
     if pca_summary_info:
-        for sname in ("all", "high_completeness"):
+        for sname in ("all", "high_completeness", "bovinae_meaningful"):
             plist = pca_summary_info.get(sname)
             if not plist:
                 continue
+            unit_lbl = "families" if sname == "bovinae_meaningful" else "subfamilies"
             lines.append(
-                f"### PCA Subset: `{sname}` (`N={plist[0]['n']}`, `P={plist[0]['p']}` subfamilies)\n"
+                f"### PCA Subset: `{sname}` (`N={plist[0]['n']}`, `P={plist[0]['p']}` {unit_lbl})\n"
             )
             lines.append(
                 "| PC | Var% | r(SNPs) | r(Gsize) | r(Ycov) | r(Xcov) | Top + Loadings | Top - Loadings |"
@@ -1850,6 +2012,100 @@ def run_analysis(args: argparse.Namespace) -> None:
                     )
             lines.append("")
 
+    chrom_end_rows = (
+        read_delimited(args.chrom_ends)
+        if args.chrom_ends and args.chrom_ends.exists()
+        else []
+    )
+    its_rows = (
+        read_delimited(args.its)
+        if args.its and args.its.exists()
+        else []
+    )
+    polarity_rows = (
+        read_delimited(args.polarity)
+        if args.polarity and args.polarity.exists()
+        else []
+    )
+    multi_allele_rows = (
+        read_delimited(args.multi_alleles)
+        if args.multi_alleles and args.multi_alleles.exists()
+        else []
+    )
+
+    if chrom_end_rows or its_rows or polarity_rows or multi_allele_rows:
+        lines.append(
+            "## 7. Chromosome-End Telomeres, ITS, Polarity & Multi-Satellite 1 bp Alleles\n"
+        )
+        if chrom_end_rows:
+            st_cnt = collections.Counter(r.get("end_status", "UNKNOWN") for r in chrom_end_rows)
+            n_gapless = sum(1 for r in chrom_end_rows if r.get("is_gapless_t2t") == "TRUE")
+            n_samp_ce = len({r.get("sample", "") for r in chrom_end_rows if r.get("sample")})
+            gaps = [
+                safe_int(r.get("p_telo_to_sat_gap_bp"))
+                for r in chrom_end_rows
+                if r.get("p_telo_to_sat_gap_bp") not in (None, "", "NA")
+            ]
+            gap_str = f", median p-telomere-to-satellite gap `{statistics.median(gaps):,.0f} bp` (n={len(gaps)})" if gaps else ""
+            lines.append(
+                f"- **Terminal telomere status ({len(chrom_end_rows)} chromosome-arm assemblies across `{n_samp_ce}` samples):** "
+                + ", ".join(f"`{k}`={v}" for k, v in st_cnt.most_common())
+                + f"; gapless T2T={n_gapless}{gap_str}."
+            )
+        if its_rows:
+            n_its_samp = len({r.get("sample", "") for r in its_rows if r.get("sample")})
+            lines.append(
+                f"- **Interstitial telomeric sequences (`ITS`):** {len(its_rows)} candidate arrays across `{n_its_samp}` carrier samples."
+            )
+        if polarity_rows:
+            sw_rates = [
+                safe_float(r.get("switches_per_mb"))
+                for r in polarity_rows
+                if safe_int(r.get("total_bp")) >= 50000 and not math.isnan(safe_float(r.get("switches_per_mb")))
+            ]
+            tot_sw = sum(safe_int(r.get("strand_switches")) for r in polarity_rows if safe_int(r.get("total_bp")) >= 50000)
+            if sw_rates:
+                lines.append(
+                    f"- **Satellite strand-switch polarity (placed arrays >= 50 kb, n={len(sw_rates)}):** "
+                    f"median `{statistics.median(sw_rates):.2f}` switches/Mb ({tot_sw} total switches)."
+                )
+        if multi_allele_rows:
+            sat_clade: dict[str, dict[str, list[float]]] = collections.defaultdict(
+                lambda: collections.defaultdict(list)
+            )
+            by_samp_sat: dict[tuple[str, str], list[int]] = collections.defaultdict(lambda: [0, 0, 0])
+            for r in multi_allele_rows:
+                sat = r.get("satellite", "")
+                smp = r.get("sample", "")
+                if not sat or not smp:
+                    continue
+                acc = by_samp_sat[(smp, sat)]
+                acc[0] += safe_int(r.get("n_allele_1"))
+                acc[1] += safe_int(r.get("n_allele_2"))
+                acc[2] += safe_int(r.get("n_allele_3"))
+            for (smp, sat), (c1, c2, c3) in by_samp_sat.items():
+                tot = c1 + c2 + c3
+                if tot >= 100:
+                    sat_clade[sat][clade_of(smp)].append((c2 + c3) / tot)
+            if sat_clade:
+                lines.append(
+                    "\n| Satellite | Variant Fraction | Clade Summaries (median across samples >= 100 monomers) |"
+                )
+                lines.append("|---|---|---|")
+                label_desc = {
+                    "SAT1.711a_C03": "1414_C vs 1413_A",
+                    "SAT1.723_C05": "685_1A vs 686_T_2A",
+                }
+                for sat in sorted(sat_clade):
+                    parts = []
+                    for c in clade_order:
+                        vals = sat_clade[sat].get(c)
+                        if vals:
+                            parts.append(f"{c} `{100 * statistics.median(vals):.1f}%` (n={len(vals)})")
+                    if parts:
+                        lines.append(f"| `{sat}` | {label_desc.get(sat, 'allele2+3')} | {'; '.join(parts)} |")
+        lines.append("")
+
     report_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
 
@@ -1898,9 +2154,38 @@ def main() -> None:
         help="Gathered verify_satellite_arrays.py verify-bed TSV",
     )
     parser.add_argument(
+        "--unified-arrays",
+        type=Path,
+        help="Optional gathered unified_arrays.tsv for family-level contiguity merging",
+    )
+    parser.add_argument(
         "--xy-tandems",
         type=Path,
         help="Gathered verify_satellite_arrays.py scan-denovo TSV",
+    )
+    parser.add_argument(
+        "--chrom-ends",
+        type=Path,
+        default=None,
+        help="Optional gathered chrom_ends.tsv from analyze_chrom_ends.py",
+    )
+    parser.add_argument(
+        "--its",
+        type=Path,
+        default=None,
+        help="Optional gathered interstitial_telomeres.tsv from analyze_chrom_ends.py",
+    )
+    parser.add_argument(
+        "--polarity",
+        type=Path,
+        default=None,
+        help="Optional gathered satellite_polarity.tsv from analyze_chrom_ends.py",
+    )
+    parser.add_argument(
+        "--multi-alleles",
+        type=Path,
+        default=None,
+        help="Optional gathered multi_sat_alleles.tsv from analyze_chrom_ends.py",
     )
     parser.add_argument(
         "--out-dir", type=Path, required=True, help="Output directory"
