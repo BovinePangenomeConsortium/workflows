@@ -184,13 +184,15 @@ rule miniprot_self_qc:
         paf="analyses/pangene/peptides/{peptides}.self_qc.paf.gz",
     wildcard_constraints:
         peptides="|".join(SINGLE_PEPTIDE_NAMES) if SINGLE_PEPTIDE_NAMES else r"__none__",
+    params:
+        max_intron=lambda wildcards: str(pangene_cfg("miniprot_max_intron", "600k")),
     threads: 4
     resources:
         mem_mb_per_cpu=5000,
         runtime="1h",
     shell:
         """
-miniprot -t {threads} --outs=0.90 -I -u {input.fasta} {input.peptides} |\
+miniprot -t {threads} --outs=0.90 -G {params.max_intron} -u {input.fasta} {input.peptides} |\
 pigz -p {threads} -c > {output.paf}
         """
 
@@ -377,13 +379,14 @@ rule miniprot_align:
         paf="analyses/pangene/{sample}.{peptides}.{clustered}.outs{outs}.paf.gz",
     params:
         outs=lambda wildcards: outs_token_to_float(wildcards.outs),
+        max_intron=lambda wildcards: str(pangene_cfg("miniprot_max_intron", "600k")),
     threads: 8
     resources:
         mem_mb_per_cpu=5000,
         runtime="2h",
     shell:
         """
-miniprot -t {threads} --outs={params.outs} -I -u --spsc={input.splicing} {input.fasta} {input.peptides} |\
+miniprot -t {threads} --outs={params.outs} -G {params.max_intron} -u --spsc={input.splicing} {input.fasta} {input.peptides} |\
 pigz -p {threads} -c > {output.paf}
         """
 

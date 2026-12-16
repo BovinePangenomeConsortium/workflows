@@ -392,7 +392,7 @@ def analyze_gfa(
         nz_g = lf_sample_nz[s]
         lf_frac = nz_g / tot_g if tot_g else 0.0
         if lin.startswith("Bubalus"):
-            is_clean_lf = 1 if lf_frac < 0.17 else 0
+            is_clean_lf = 1 if lf_frac < 0.12 else 0
         elif lin in {"Bibos", "Bison", "Yak"}:
             is_clean_lf = 1 if lf_frac < 0.11 else 0
         else:
@@ -422,6 +422,29 @@ def analyze_gfa(
             "lf_gt0_genes": nz_g,
             "lf_gt0_frac": lf_frac,
         }
+
+    # Auto-deduplicate in_n1 to one haplotype per animal_id when Bovinae_n1 is not explicit
+    has_explicit_n1 = any(
+        "Bovinae_n1" in {x.strip() for x in meta[s].get("Graphs", "").split(";") if x.strip()}
+        for s in samples
+    )
+    if not has_explicit_n1 and samples:
+        by_animal: Dict[str, List[dict]] = defaultdict(list)
+        for rec in samples.values():
+            by_animal[rec["animal_id"] or rec["sample_id"]].append(rec)
+        hap_rank = {"0": 0, "1": 1, "2": 2}
+        for recs in by_animal.values():
+            recs.sort(
+                key=lambda rec: (
+                    hap_rank.get(rec["haplotype"], 3),
+                    -rec["is_X"],
+                    rec["lf_gt0_frac"],
+                    rec["sample_id"],
+                )
+            )
+            recs[0]["in_n1"] = 1
+            for rec in recs[1:]:
+                rec["in_n1"] = 0
 
     all_sids = sorted(samples.keys())
     lineages = sorted({r["lineage"] for r in samples.values()})
@@ -1001,6 +1024,7 @@ def analyze_gfa(
         score = (max_frac - min_frac) * math.log2(1 + len(sids_hit)) * (1.5 if n_named > 0 else 0.7)
         inv_rows.append({
             "score": round(score, 2),
+            "inversion_class": "multi_gene" if len(bgenes) >= 2 else "single_gene_flip",
             "ref_chr": rchr,
             "n_genes": len(bgenes),
             "n_named_or_immune": n_named,
@@ -1090,9 +1114,17 @@ def analyze_gfa(
             if h > 0:
                 lin_hits.append(f"{lin}:{h}/{len(ls)}")
         gclass = classify_gene(g)
+        hi_freq = len(sids_hit) >= max(4, int(0.75 * len(vsids)))
+        if hi_freq and ev["transloc"] > ev["disp_dup"]:
+            event_class = "ref_placement_anomaly"
+        elif hi_freq:
+            event_class = "ubiquitous_dispersed_paralog"
+        else:
+            event_class = "lineage_specific_ectopic"
         score = (max_frac - min_frac) * math.log2(1 + len(sids_hit)) * (1.5 if gclass in {"Named", "Immune_Array"} else 0.6)
         ectopic_rows.append({
             "score": round(score, 2),
+            "event_class": event_class,
             "gene": g, "gene_class": gclass, "LN": seg_info[g][0],
             "ref_chr": rchr, "type": etype, "ectopic_chr": flank_chr,
             "left_flank": lg_name, "right_flank": rg_name,
@@ -1104,7 +1136,14 @@ def analyze_gfa(
             "examples": "; ".join(ev["examples"]),
         })
 
-    ectopic_rows.sort(key=lambda r: (r["gene_class"] in {"Named", "Immune_Array"}, r["score"]), reverse=True)
+    ectopic_rows.sort(
+        key=lambda r: (
+            r["event_class"] == "lineage_specific_ectopic",
+            r["gene_class"] in {"Named", "Immune_Array"},
+            r["score"],
+        ),
+        reverse=True,
+    )
     write_tsv(os.path.join(outdir, "ectopic_translocations.tsv"), ectopic_rows)
 
     # 9. Novel GFA adjacencies
@@ -1247,6 +1286,7 @@ def analyze_gfa(
         "n_segments": len(all_genes),
         "n_gfa_samples": len(gfa_samples),
         "n_annotated_samples": len(all_sids),
+        "n_n1_animals": sum(1 for s in all_sids if samples[s]["in_n1"] == 1),
         "unannotated_samples": unannotated,
         "unannotated_nearest_neighbors": unannotated_nn,
         "lineage_counts": dict(Counter(samples[s]["lineage"] for s in all_sids)),
@@ -1257,7 +1297,10 @@ def analyze_gfa(
             "nonref_genes": len(nonref_rows),
             "multigene_cnv_blocks": len(blocks),
             "lineage_inversions": len(inv_rows),
+            "lineage_inversions_multigene": sum(1 for r in inv_rows if r["inversion_class"] == "multi_gene"),
             "ectopic_translocations": len(ectopic_rows),
+            "ectopic_lineage_specific": sum(1 for r in ectopic_rows if r["event_class"] == "lineage_specific_ectopic"),
+            "ectopic_ref_placement_anomalies": sum(1 for r in ectopic_rows if r["event_class"] == "ref_placement_anomaly"),
             "lineage_novel_edges_reported": min(1500, len(novel_edge_rows)),
             "lineage_lf_disruptions": len(lf_rows),
         },

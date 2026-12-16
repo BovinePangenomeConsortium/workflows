@@ -150,7 +150,8 @@ pangene:
   self_qc_max_st: 0
   self_qc_min_qcov: 0.70
 
-  # Scope-specific miniprot --outs thresholds: strict within Bos/Bovina, slightly relaxed across Bubalus
+  # Scope-specific miniprot --outs thresholds & fixed max intron (-G avoids -I assembly-size-dependent ~190-200kb dropouts)
+  miniprot_max_intron: "600k"
   miniprot_outs_default: 0.97
   miniprot_outs_by_graph:
     BosTaurus: 0.97
@@ -160,7 +161,7 @@ pangene:
     Bovinae: 0.95
     Bovinae_n1: 0.95
 
-  # Downstream lineage & structural analysis options
+  # Downstream lineage & structural analysis options (set pca/grouping_map paths if present)
   ref_sample: "85D7A68E_0"
-  pca: "analyses/PCA/Bovinae.all.eigenvec"
-  grouping_map: "analyses/BPC_grouping_mappings.csv"
+  pca: ""  # e.g. "analyses/PCA/Bovinae.all.eigenvec"
+  grouping_map: ""  # e.g. "analyses/BPC_grouping_mappings.csv"

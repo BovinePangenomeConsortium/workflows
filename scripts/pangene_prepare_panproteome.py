@@ -32,6 +32,12 @@ MT_GENE_NAMES = {
     "ATP6", "ATP8", "COX1", "COX2", "COX3", "CYTB",
     "ND1", "ND2", "ND3", "ND4", "ND4L", "ND5", "ND6",
 }
+MT_LOCUS_TAG_RE = re.compile(r"^[A-Z0-9]+_(?:mgp|p)\d+$", re.IGNORECASE)
+MT_MGP_RE = re.compile(r"^[A-Z0-9]+_mgp\d+$", re.IGNORECASE)
+MT_CORE_DESC_RE = re.compile(
+    r"\b(?:NADH dehydrogenase subunit|cytochrome c oxidase subunit|cytochrome b|ATP synthase F0 subunit)\b",
+    re.IGNORECASE,
+)
 TE_KEYWORDS = (
     "endogenous retrovirus",
     "retrovirus",
@@ -168,26 +174,47 @@ def parse_self_paf(path: str) -> Dict[str, Tuple[int, int, float, int]]:
     return best
 
 
-def detect_mt_contigs(raw_entries: List[Tuple[str, str]]) -> Set[str]:
+def detect_mt_contigs(
+    raw_entries: List[Tuple[str, str]],
+    desc_map: Optional[Dict[str, str]] = None,
+) -> Set[str]:
     """Identify mitochondrial contigs in a source FASTA.
 
-    Marks any contig named MT/chrM/chrMT OR any non-empty contig whose gene
-    symbols overlap >= 4 of the 13 standard vertebrate mitochondrial genes.
+    Marks any contig named MT/chrM/chrMT, any contig whose gene symbols
+    overlap >= 4 of the 13 standard vertebrate mitochondrial genes, OR any
+    small organelle-sized contig (<= 30 loci) with >= 4 mitogenome locus tags
+    (*_mgp* / *_p*) or >= 4 core OXPHOS organelle product descriptions.
     """
     mt_contigs: Set[str] = set()
     contig_mt_genes: Dict[str, Set[str]] = defaultdict(set)
+    contig_total_genes: Counter = Counter()
+    contig_locus_tags: Dict[str, Set[str]] = defaultdict(set)
+    contig_core_mt_descs: Dict[str, Set[str]] = defaultdict(set)
+    dmap = desc_map or {}
     for header, _ in raw_entries:
-        _, gene, _ = parse_header(header)
+        _, gene, prot_id = parse_header(header)
         contig = parse_header_contig(header)
         if not contig:
             continue
+        contig_total_genes[contig] += 1
         if contig.upper() in MT_CONTIG_NAMES:
             mt_contigs.add(contig)
         g_up = gene.upper()
         if g_up in MT_GENE_NAMES:
             contig_mt_genes[contig].add(g_up)
+        if MT_LOCUS_TAG_RE.match(gene):
+            contig_locus_tags[contig].add(g_up)
+        desc = dmap.get(prot_id, "")
+        if desc and MT_CORE_DESC_RE.search(desc):
+            contig_core_mt_descs[contig].add(g_up)
     for contig, genes in contig_mt_genes.items():
         if len(genes) >= 4:
+            mt_contigs.add(contig)
+    for contig, tot in contig_total_genes.items():
+        if tot <= 30 and (
+            len(contig_locus_tags[contig]) >= 4
+            or len(contig_core_mt_descs[contig]) >= 4
+        ):
             mt_contigs.add(contig)
     return mt_contigs
 
@@ -306,9 +333,9 @@ def cmd_merge(args: argparse.Namespace) -> None:
 
     for source, priority, path in parsed_inputs:
         raw_entries = list(read_fasta(path))
-        mt_contigs = detect_mt_contigs(raw_entries)
-        qc_map = self_pafs.get(source)
         desc_map = raw_peps.get(source, {})
+        mt_contigs = detect_mt_contigs(raw_entries, desc_map=desc_map)
+        qc_map = self_pafs.get(source)
         exon_map = gtf_exons.get(source, {})
 
         stats = source_stats.setdefault(
@@ -355,7 +382,11 @@ def cmd_merge(args: argparse.Namespace) -> None:
             drop_reason = ""
 
             # 1. Hygiene & product-description filters
-            is_mt = (contig in mt_contigs) or (contig.upper() in MT_CONTIG_NAMES)
+            is_mt = (
+                (contig in mt_contigs)
+                or (contig.upper() in MT_CONTIG_NAMES)
+                or bool(MT_MGP_RE.match(gene))
+            )
             if not args.keep_mt and is_mt:
                 passed = False
                 drop_reason = "mitochondrial"

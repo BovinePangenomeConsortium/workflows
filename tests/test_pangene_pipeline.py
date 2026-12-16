@@ -18,6 +18,7 @@ sys.path.insert(0, SCRIPTS_DIR)
 
 import pangene_analyze_gfa
 import pangene_filter_paf
+import pangene_prepare_panproteome
 import pangene_validate_paf
 
 
@@ -703,6 +704,8 @@ class TestPangenePipeline(unittest.TestCase):
         self.assertIn("pangene_lineage_analysis", smk)
         self.assertIn("pangene_tiered", smk)
         self.assertIn("pangene_lineage_analysis_tiered", smk)
+        self.assertIn("-G {params.max_intron}", smk)
+        self.assertNotIn(" -I ", smk)
 
     def test_self_sample_config_honours_assemblies_dir(self):
         with open(os.path.join(REPO_ROOT, "snakepit", "pangene.smk"), "r", encoding="utf-8") as fh:
@@ -717,6 +720,131 @@ class TestPangenePipeline(unittest.TestCase):
                 cfg_text = fh.read()
             self.assertNotIn('self_fasta: "data/assemblies/', cfg_text, msg=cfg_name)
             self.assertIn('self_sample: "85D7A68E_0"', cfg_text, msg=cfg_name)
+            self.assertIn('miniprot_max_intron: "600k"', cfg_text, msg=cfg_name)
+            self.assertIn('pca: ""', cfg_text, msg=cfg_name)
+            self.assertIn('grouping_map: ""', cfg_text, msg=cfg_name)
+
+    def test_filter_organelle_mt_locus_tags_keeps_nuclear_mito(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            anchor_faa = os.path.join(tmp, "anchor.faa")
+            yak_faa = os.path.join(tmp, "yak.faa")
+            yak_raw = os.path.join(tmp, "yak.raw.faa")
+            out_faa = os.path.join(tmp, "merged.faa")
+            out_prov = os.path.join(tmp, "prov.tsv")
+            out_qc = os.path.join(tmp, "qc.tsv")
+
+            with open(anchor_faa, "w", encoding="utf-8") as fh:
+                fh.write(">ANCH1:NP_001 1\n" + "M" + "A" * 69 + "\n")
+
+            # Yak input includes:
+            # - 5 KEG14_p* organelle proteins on small contig NC_006853
+            # - 1 H0I40_mgp04 without contig field
+            # - 1 nuclear-encoded mitochondrial protein OPA1 on chr1 (must be KEPT)
+            with open(yak_faa, "w", encoding="utf-8") as fh:
+                for i in range(1, 6):
+                    fh.write(f">KEG14_p0{i}:YP_000{i} NC_006853\n" + "M" + "C" * (60 + i) + "\n")
+                fh.write(">H0I40_mgp04:YP_0099\n" + "M" + "D" * 64 + "\n")
+                fh.write(">OPA1:XP_001 1\n" + "M" + "E" * 69 + "\n")
+
+            with open(yak_raw, "w", encoding="utf-8") as fh:
+                fh.write(">XP_001 dynamin-like GTPase OPA1, mitochondrial [Bos grunniens]\n")
+
+            argv_save = sys.argv
+            try:
+                sys.argv = [
+                    "pangene_prepare_panproteome.py",
+                    "merge",
+                    "--inputs", f"ARS:1:{anchor_faa}",
+                    "--inputs", f"Yak:4:{yak_faa}",
+                    "--raw-pep", f"Yak:{yak_raw}",
+                    "--out-faa", out_faa,
+                    "--out-provenance", out_prov,
+                    "--out-qc-tsv", out_qc,
+                ]
+                pangene_prepare_panproteome.main()
+            finally:
+                sys.argv = argv_save
+
+            kept_tokens = [h.split()[0] for h, _ in pangene_prepare_panproteome.read_fasta(out_faa)]
+            self.assertIn("ANCH1:NP_001", kept_tokens)
+            self.assertIn("OPA1:XP_001", kept_tokens)
+            self.assertFalse(any("KEG14_p" in t or "H0I40_mgp" in t for t in kept_tokens))
+
+    def test_n1_auto_dedup_bubalus_lf_and_stratification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gfa_path = os.path.join(tmp, "strat.gfa")
+            meta_csv = os.path.join(tmp, "meta.csv")
+            outdir = os.path.join(tmp, "out")
+
+            # 8 samples across 7 unique animals (TAUDP_1 & TAUDP_2 share animal_id TAUDP, no Bovinae_n1 in Graphs)
+            # BUB1 has 0 lf>0; BUB2 has 2/12 lf>0 = 0.1667 (>= 0.12 -> excluded from is_clean_lf)
+            samples = [
+                ("REF", "0", "F", "Bos taurus", "Taurine", "Hereford", "All;Bovinae", "Y"),
+                ("TAUDP", "1", "M", "Bos taurus", "Taurine", "Angus", "All;Bovinae", ""),
+                ("TAUDP", "2", "M", "Bos taurus", "Taurine", "Angus", "All;Bovinae", ""),
+                ("TAU2", "0", "F", "Bos taurus", "Taurine", "Jersey", "All;Bovinae", ""),
+                ("BUB1", "0", "F", "Bubalus bubalis", "River", "Nili Ravi", "All;Bovinae", ""),
+                ("BUB2", "0", "F", "Bubalus bubalis", "River", "Murrah", "All;Bovinae", ""),
+                ("IND1", "0", "F", "Bos taurus", "Indicine", "Gyr", "All;Bovinae", ""),
+                ("IND2", "0", "F", "Bos taurus", "Indicine", "Nelore", "All;Bovinae", ""),
+            ]
+            with open(meta_csv, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["Animal ID", "Haplotype", "Sex", "Species", "Subspecies", "Breed", "Graphs", "Reference annotation"])
+                w.writerows(samples)
+
+            chr1_genes = ["G1A", "G1B", "G1C", "INV1", "INV2", "G1D", "G1E", "G1F"]
+            chr2_genes = ["G2A", "G2B", "G2C", "MISREF", "LINEC", "G2D", "G2E"]
+            with open(gfa_path, "w", encoding="utf-8") as fh:
+                for g in chr1_genes + chr2_genes:
+                    fh.write(f"S\t{g}\t*\tLN:i:300\tng:i:8\tnc:i:8\tc1:i:8\tc2:i:0\tpp:Z:{g}:P1\n")
+                for aid, hap, _, sp, sub, *_ in samples:
+                    sid = f"{aid}_{hap}"
+                    is_bub = (sp == "Bubalus bubalis")
+                    is_ind = (sub == "Indicine")
+                    # Chr 1: Bubalus has INV1/INV2 inverted; all 7 non-ref have MISREF between G1D and G1E (ref_placement_anomaly); Indicine has LINEC (lineage_specific_ectopic)
+                    w1 = [">G1A", ">G1B", ">G1C"]
+                    if is_bub:
+                        w1.extend(["<INV2", "<INV1"])
+                    else:
+                        w1.extend([">INV1", ">INV2"])
+                    w1.append(">G1D")
+                    if sid != "REF_0":
+                        w1.append(">MISREF")
+                    if is_ind:
+                        w1.append(">LINEC")
+                    w1.extend([">G1E", ">G1F"])
+                    lf1 = [1, 1] + [0] * (len(w1) - 2) if sid == "BUB2_0" else [0] * len(w1)
+                    fh.write(f"W\t{aid}\t{hap}\t1\t1\t3000\t{''.join(w1)}\tlf:B:i,{','.join(map(str, lf1))}\n")
+
+                    # Chr 2 reference placement for MISREF and LINEC
+                    w2 = ">G2A>G2B>G2C>MISREF>LINEC>G2D>G2E" if sid == "REF_0" else ">G2A>G2B>G2C>LINEC>G2D>G2E"
+                    n2 = 7 if sid == "REF_0" else 6
+                    fh.write(f"W\t{aid}\t{hap}\t2\t1\t3000\t{w2}\tlf:B:i,{','.join(['0']*n2)}\n")
+
+            res = pangene_analyze_gfa.analyze_gfa(gfa_path, meta_csv, outdir, ref_sample="REF_0")
+            self.assertEqual(res["n_annotated_samples"], 8)
+            self.assertEqual(res["n_n1_animals"], 7)
+            self.assertEqual(res["counts"]["lineage_inversions_multigene"], 1)
+            self.assertEqual(res["counts"]["ectopic_lineage_specific"], 1)
+            self.assertEqual(res["counts"]["ectopic_ref_placement_anomalies"], 1)
+
+            with open(os.path.join(outdir, "lineage_sample_table.tsv"), encoding="utf-8") as fh:
+                st = {r["sample_id"]: r for r in csv.DictReader(fh, delimiter="\t")}
+            self.assertEqual(int(st["TAUDP_1"]["in_Bovinae_n1"]) + int(st["TAUDP_2"]["in_Bovinae_n1"]), 1)
+            self.assertEqual(st["BUB1_0"]["is_clean_lf"], "1")
+            self.assertEqual(st["BUB2_0"]["is_clean_lf"], "0")
+
+            with open(os.path.join(outdir, "lineage_inversions.tsv"), encoding="utf-8") as fh:
+                invs = list(csv.DictReader(fh, delimiter="\t"))
+            self.assertEqual(invs[0]["inversion_class"], "multi_gene")
+
+            with open(os.path.join(outdir, "ectopic_translocations.tsv"), encoding="utf-8") as fh:
+                ects = list(csv.DictReader(fh, delimiter="\t"))
+            self.assertEqual(ects[0]["gene"], "LINEC")
+            self.assertEqual(ects[0]["event_class"], "lineage_specific_ectopic")
+            by_g = {r["gene"]: r for r in ects}
+            self.assertEqual(by_g["MISREF"]["event_class"], "ref_placement_anomaly")
 
 
 if __name__ == "__main__":
