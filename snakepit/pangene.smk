@@ -1,5 +1,48 @@
+def _as_bool(val, default=False):
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in ("true", "yes", "1", "t", "y", "on"):
+        return True
+    if s in ("false", "no", "0", "f", "n", "off", ""):
+        return False
+    return default
+
+
 def pangene_cfg(key, default=None):
+    prefixed = f"pangene_{key}"
+    if prefixed in config:
+        return config[prefixed]
+    if key != "metadata" and key in config:
+        return config[key]
     return config.get("pangene", {}).get(key, default)
+
+
+def resolve_peptide_self_fasta(peptides_name):
+    entry = config.get("peptides", {}).get(peptides_name, {})
+    self_sample = str(entry.get("self_sample", "") or "").strip()
+    if self_sample:
+        candidate = ASSEMBLIES_DIR / f"{self_sample}.fa.gz"
+        if self_sample in manifest_records or candidate.exists():
+            return str(candidate)
+        return None
+    raw_fasta = str(entry.get("self_fasta", "") or "").strip()
+    if not raw_fasta:
+        return None
+    if "{assemblies_dir}" in raw_fasta:
+        return raw_fasta.format(assemblies_dir=str(ASSEMBLIES_DIR))
+    default_prefix = "data/assemblies/"
+    if (
+        raw_fasta.startswith(default_prefix)
+        and ASSEMBLIES_DIR != Path("data/assemblies")
+        and not Path(raw_fasta).exists()
+    ):
+        return str(ASSEMBLIES_DIR / raw_fasta[len(default_prefix):])
+    return raw_fasta
 
 
 def is_panproteome(peptides_name):
@@ -33,25 +76,25 @@ def get_panproteome_sources(peptides_name):
 
 def get_panproteome_merge_inputs(wildcards):
     deps = []
-    use_self_qc = pangene_cfg("self_qc_filter", True) and not config.get("skip_self_qc", False)
+    use_self_qc = _as_bool(pangene_cfg("self_qc_filter", True), True) and not _as_bool(config.get("skip_self_qc", False), False)
     for src, _ in get_panproteome_sources(wildcards.peptides):
         deps.append(f"analyses/pangene/peptides/{src}.pangene.faa.gz")
         deps.append(f"analyses/pangene/peptides/{src}.pep.faa.gz")
         deps.append(f"analyses/pangene/peptides/{src}.gtf.gz")
-        if use_self_qc and config["peptides"][src].get("self_fasta"):
+        if use_self_qc and resolve_peptide_self_fasta(src):
             deps.append(f"analyses/pangene/peptides/{src}.self_qc.paf.gz")
     return deps
 
 
 def get_panproteome_merge_cli_args(wildcards):
     args = []
-    use_self_qc = pangene_cfg("self_qc_filter", True) and not config.get("skip_self_qc", False)
+    use_self_qc = _as_bool(pangene_cfg("self_qc_filter", True), True) and not _as_bool(config.get("skip_self_qc", False), False)
     for src, meta in get_panproteome_sources(wildcards.peptides):
         prio = int(meta.get("priority", 10))
         args.append(f"--inputs {src}:{prio}:analyses/pangene/peptides/{src}.pangene.faa.gz")
         args.append(f"--raw-pep {src}:analyses/pangene/peptides/{src}.pep.faa.gz")
         args.append(f"--gtf {src}:analyses/pangene/peptides/{src}.gtf.gz")
-        if use_self_qc and config["peptides"][src].get("self_fasta"):
+        if use_self_qc and resolve_peptide_self_fasta(src):
             args.append(f"--self-paf {src}:analyses/pangene/peptides/{src}.self_qc.paf.gz")
     return " ".join(args)
 
@@ -130,7 +173,13 @@ pangene.js getaa {params.canonical} {input.GTF} {input.peptides} 2> {output.log}
 rule miniprot_self_qc:
     input:
         peptides="analyses/pangene/peptides/{peptides}.pangene.faa.gz",
-        fasta=lambda wildcards: config["peptides"][wildcards.peptides]["self_fasta"],
+        fasta=lambda wildcards: (
+            resolve_peptide_self_fasta(wildcards.peptides)
+            or str(
+                ASSEMBLIES_DIR
+                / f"{config['peptides'][wildcards.peptides].get('self_sample', wildcards.peptides)}.fa.gz"
+            )
+        ),
     output:
         paf="analyses/pangene/peptides/{peptides}.self_qc.paf.gz",
     wildcard_constraints:
@@ -163,7 +212,7 @@ rule build_panproteome:
         isoform_mode=lambda wildcards: str(pangene_cfg("isoform_mode", "match_anchor")),
         anchor_max_priority=lambda wildcards: int(pangene_cfg("anchor_max_priority", 2)),
         dedup_anchor_flag=lambda wildcards: (
-            "--dedup-anchor-symbols" if pangene_cfg("dedup_anchor_symbols", True) else ""
+            "--dedup-anchor-symbols" if _as_bool(pangene_cfg("dedup_anchor_symbols", True), True) else ""
         ),
         min_aa=lambda wildcards: int(pangene_cfg("min_aa", 50)),
         max_x_frac=lambda wildcards: float(pangene_cfg("max_x_frac", 0.05)),
@@ -315,7 +364,7 @@ rule miniprot_align:
     input:
         fasta=(
             rules.miniprot_index.output["index"]
-            if config.get("miniprot_index", False)
+            if _as_bool(config.get("miniprot_index", False), False)
             else rules.panSN_renaming.output["fasta"][0]
         ),
         splicing=rules.minisplice_predict.output["splicing"],

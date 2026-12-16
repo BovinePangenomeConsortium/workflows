@@ -49,21 +49,21 @@ peptides:
     proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/002/263/795/GCF_002263795.3_ARS-UCD2.0/GCF_002263795.3_ARS-UCD2.0_protein.faa.gz"
     GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/002/263/795/GCF_002263795.3_ARS-UCD2.0/GCF_002263795.3_ARS-UCD2.0_genomic.gtf.gz"
     chrom_alias: "https://hgdownload.soe.ucsc.edu/hubs/GCF/002/263/795/GCF_002263795.3/GCF_002263795.3.chromAlias.txt"
-    self_fasta: "data/assemblies/85D7A68E_0.fa.gz"
+    self_sample: "85D7A68E_0"
 
   ARS_UCD2.0_Ensembl:
     source: "Ensembl"
     canonical: true
     proteins: "https://ftp.ensembl.org/pub/release-115/fasta/bos_taurus/pep/Bos_taurus.ARS-UCD2.0.pep.all.fa.gz"
     GTF: "https://ftp.ensembl.org/pub/release-115/gtf/bos_taurus/Bos_taurus.ARS-UCD2.0.115.gtf.gz"
-    self_fasta: "data/assemblies/85D7A68E_0.fa.gz"
+    self_sample: "85D7A68E_0"
 
   Tharparkar_RefSeq:
     source: "RefSeq"
     canonical: false
     proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/029/378/745/GCF_029378745.1_NIAB-ARS_B.indTharparkar_mat_pri_1.0/GCF_029378745.1_NIAB-ARS_B.indTharparkar_mat_pri_1.0_protein.faa.gz"
     GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/029/378/745/GCF_029378745.1_NIAB-ARS_B.indTharparkar_mat_pri_1.0/GCF_029378745.1_NIAB-ARS_B.indTharparkar_mat_pri_1.0_genomic.gtf.gz"
-    self_fasta: "data/assemblies/7BB17341_2.fa.gz"
+    self_sample: "7BB17341_2"
 
   Bosgru_T2T_RefSeq:
     source: "RefSeq"
@@ -76,7 +76,7 @@ peptides:
     canonical: false
     proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/032/452/875/GCF_032452875.1_ARS-OSU_banteng_1.0/GCF_032452875.1_ARS-OSU_banteng_1.0_protein.faa.gz"
     GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/032/452/875/GCF_032452875.1_ARS-OSU_banteng_1.0/GCF_032452875.1_ARS-OSU_banteng_1.0_genomic.gtf.gz"
-    self_fasta: "data/assemblies/B9916A3E_0.fa.gz"
+    self_sample: "B9916A3E_0"
 
   RiverBuffalo_RefSeq:
     source: "RefSeq"
@@ -97,7 +97,7 @@ peptides:
   #   canonical: false
   #   proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/027/580/195/GCF_027580195.1_NWIPB_WYAK_1.1/GCF_027580195.1_NWIPB_WYAK_1.1_protein.faa.gz"
   #   GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/027/580/195/GCF_027580195.1_NWIPB_WYAK_1.1/GCF_027580195.1_NWIPB_WYAK_1.1_genomic.gtf.gz"
-  #   self_fasta: "data/assemblies/E9520DBA_1.fa.gz"
+  #   self_sample: "E9520DBA_1"
 
 panproteomes:
   Bos_PanProteome:

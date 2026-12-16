@@ -651,6 +651,20 @@ class TestPangenePipeline(unittest.TestCase):
         self.assertIn("pangene_tiered", smk)
         self.assertIn("pangene_lineage_analysis_tiered", smk)
 
+    def test_self_sample_config_honours_assemblies_dir(self):
+        with open(os.path.join(REPO_ROOT, "snakepit", "pangene.smk"), "r", encoding="utf-8") as fh:
+            smk = fh.read()
+        self.assertIn("def resolve_peptide_self_fasta(", smk)
+        self.assertIn("resolve_peptide_self_fasta(wildcards.peptides)", smk)
+        self.assertIn("def _as_bool(", smk)
+
+        for cfg_name in ("pangene_panproteome.yaml", "pangene_panproteome.example.yaml"):
+            cfg_path = os.path.join(REPO_ROOT, "config", cfg_name)
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                cfg_text = fh.read()
+            self.assertNotIn('self_fasta: "data/assemblies/', cfg_text, msg=cfg_name)
+            self.assertIn('self_sample: "85D7A68E_0"', cfg_text, msg=cfg_name)
+
 
 if __name__ == "__main__":
     unittest.main()
