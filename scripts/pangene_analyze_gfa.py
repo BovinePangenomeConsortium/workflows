@@ -24,6 +24,7 @@ import math
 import os
 import re
 from collections import Counter, defaultdict
+from itertools import chain
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 AUTOSOMES = {str(i) for i in range(1, 30)}
@@ -168,30 +169,41 @@ def load_metadata_table(path: str) -> Dict[str, dict]:
     """Load legacy BPC_assemblies.csv, data_ingest assemblies.tsv, or BPC_metadata_with_QC TSV."""
     meta: Dict[str, dict] = {}
     with open(path, encoding="utf-8-sig") as f:
-        first_line = f.readline()
+        first_line = next((line for line in f if line.strip()), "")
         if not first_line:
             return meta
-        f.seek(0)
+        first_line = first_line.lstrip("\ufeff")
         delim = "\t" if "\t" in first_line else ","
-        for r in csv.DictReader(f, delimiter=delim):
-            aid = _first_nonempty(r, "Animal ID", "animal_id")
-            hap = _first_nonempty(r, "Haplotype", "haplotype")
-            sid = _first_nonempty(r, "sample", "Filename") or f"{aid}_{hap}"
+        for r in csv.DictReader(chain((first_line,), f), delimiter=delim):
+            clean_r = {
+                k.strip().lstrip("\ufeff"): (v.strip() if isinstance(v, str) else v)
+                for k, v in r.items()
+                if k is not None
+            }
+            aid = _first_nonempty(clean_r, "Animal ID", "animal_id")
+            hap = _first_nonempty(clean_r, "Haplotype", "haplotype")
+            if aid and hap:
+                sid = f"{aid}_{hap}"
+            else:
+                sid = _first_nonempty(clean_r, "sample", "Sample", "Filename", "filename")
+            if not sid:
+                continue
             norm = {
-                **r,
+                **clean_r,
                 "Animal ID": aid,
                 "Haplotype": hap,
-                "Sex": _first_nonempty(r, "Sex", "sex"),
-                "Species": _first_nonempty(r, "Species", "species"),
-                "Subspecies": _first_nonempty(r, "Subspecies", "subspecies"),
-                "Breed": _first_nonempty(r, "Breed", "breed"),
-                "Graphs": _first_nonempty(r, "Graphs", "graphs"),
-                "Reference annotation": _first_nonempty(r, "Reference annotation", "reference_annotation"),
-                "X covered": _first_nonempty(r, "X covered", "x_covered"),
-                "autosomes covered": _first_nonempty(r, "autosomes covered", "autosomes_covered"),
-                "NG50": _first_nonempty(r, "NG50", "ng50"),
-                "SNPs": _first_nonempty(r, "SNPs", "snps"),
-                "InDels": _first_nonempty(r, "InDels", "indels"),
+                "Filename": _first_nonempty(clean_r, "Filename", "filename"),
+                "Sex": _first_nonempty(clean_r, "Sex", "sex"),
+                "Species": _first_nonempty(clean_r, "Species", "species"),
+                "Subspecies": _first_nonempty(clean_r, "Subspecies", "subspecies"),
+                "Breed": _first_nonempty(clean_r, "Breed", "breed"),
+                "Graphs": _first_nonempty(clean_r, "Graphs", "graphs"),
+                "Reference annotation": _first_nonempty(clean_r, "Reference annotation", "reference_annotation"),
+                "X covered": _first_nonempty(clean_r, "X covered", "x_covered"),
+                "autosomes covered": _first_nonempty(clean_r, "autosomes covered", "autosomes_covered"),
+                "NG50": _first_nonempty(clean_r, "NG50", "ng50"),
+                "SNPs": _first_nonempty(clean_r, "SNPs", "snps"),
+                "InDels": _first_nonempty(clean_r, "InDels", "indels"),
             }
             meta[sid] = norm
     return meta
@@ -236,10 +248,24 @@ def analyze_gfa(
     meta = load_metadata_table(metadata_path)
 
     fn2sid: Dict[str, str] = {}
+    for sid, rec in meta.items():
+        fn2sid[sid] = sid
+        if rec.get("Filename"):
+            fn2sid[rec["Filename"]] = sid
+        if rec.get("sample"):
+            fn2sid[rec["sample"]] = sid
     if grouping_map_path and os.path.exists(grouping_map_path):
         with open(grouping_map_path, encoding="utf-8-sig") as f:
             for r in csv.DictReader(f):
-                fn2sid[r["filename"]] = r["sample ID"]
+                clean_g = {
+                    k.strip().lstrip("\ufeff"): (v.strip() if isinstance(v, str) else v)
+                    for k, v in r.items()
+                    if k is not None
+                }
+                fn = _first_nonempty(clean_g, "filename", "Filename")
+                mapped_sid = _first_nonempty(clean_g, "sample ID", "sample_id", "sample")
+                if fn and mapped_sid:
+                    fn2sid[fn] = mapped_sid
 
     pca: Dict[str, List[float]] = {}
     has_pca = bool(pca_path and os.path.exists(pca_path))

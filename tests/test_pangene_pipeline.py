@@ -635,6 +635,59 @@ class TestPangenePipeline(unittest.TestCase):
             self.assertNotIn("XGENE", pav_qc)
             self.assertIn("SKIDA1", pav_qc)
 
+    def test_analyze_gfa_bom_and_filename_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gfa_path = os.path.join(tmp, "alias.gfa")
+            csv_path = os.path.join(tmp, "BPC_metadata.csv")
+            pca_path = os.path.join(tmp, "pca.eigenvec")
+
+            rows = [
+                ("REF", "0", "Hereford_ref", "F", "Bos taurus", "Taurine", "Hereford", "All;Bovinae_n1", "Y", "0.99", "0.99", "60"),
+                ("TAU1", "0", "Jersey_1", "F", "Bos taurus", "Taurine", "Jersey", "All;Bovinae_n1", "", "0.99", "0.95", "60"),
+                ("TAUM1", "0", "Angus_m1", "M", "Bos taurus", "Taurine", "Angus", "All;Bovinae_n1", "", "0.99", "0.01", "60"),
+                ("TAUM2", "0", "Angus_m2", "M", "Bos taurus", "Taurine", "Angus", "All;Bovinae_n1", "", "0.99", "0.01", "60"),
+                ("IND1", "0", "Gyr_1", "F", "Bos taurus", "Indicine", "Gyr", "All;Bovinae_n1", "", "0.99", "0.95", "60"),
+                ("IND2", "0", "Gyr_2", "F", "Bos taurus", "Indicine", "Gyr", "All;Bovinae_n1", "", "0.99", "0.95", "60"),
+                ("IND3", "0", "Nelore_1", "F", "Bos taurus", "Indicine", "Nelore", "All;Bovinae_n1", "", "0.99", "0.95", "60"),
+                ("INDEA", "0", "Leiqiong_1", "F", "Bos taurus", "", "Leiqiong", "All;Bovinae_n1", "", "0.99", "0.95", "60"),
+            ]
+
+            with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+                fh.write("\ufeff")
+                w = csv.writer(fh)
+                w.writerow(["Animal ID", "Haplotype", "Filename", "Sex", "Species", "Subspecies", "Breed", "Graphs", "Reference annotation", "autosomes covered", "X covered", "NG50", "SNPs", "InDels"])
+                for aid, hap, fn, sex, sp, sub, br, gr, ref_ann, ac, xc, ng in rows:
+                    w.writerow([aid, hap, fn, sex, sp, sub, br, gr, ref_ann, ac, xc, ng, "5000000", "900000"])
+
+            with open(pca_path, "w", encoding="utf-8") as fh:
+                fh.write("#IID PC1 PC2\n")
+                for _, _, fn, _, _, sub, br, *_ in rows:
+                    pc1 = "-0.05" if (sub == "Indicine" or br == "Leiqiong") else "0.05"
+                    fh.write(f"{fn} {pc1} 0.0\n")
+
+            with open(gfa_path, "w", encoding="utf-8") as fh:
+                for g in ("FL1", "SKIDA1", "FL2", "XGENE"):
+                    fh.write(f"S\t{g}\t*\tLN:i:300\tng:i:8\tnc:i:8\tc1:i:8\tc2:i:0\tpp:Z:{g}:P1\n")
+                for aid, hap, _, sex, sp, sub, br, *_ in rows:
+                    is_ind = (sub == "Indicine" or br == "Leiqiong")
+                    walk = ">FL1>FL2" if is_ind else ">FL1>SKIDA1>FL2"
+                    lf = "0,0" if is_ind else "0,0,0"
+                    fh.write(f"W\t{aid}\t{hap}\t1\t1\t3000\t{walk}\tlf:B:i,{lf}\n")
+                    if sex != "M":
+                        fh.write(f"W\t{aid}\t{hap}\tX\t1\t1000\t>XGENE\tlf:B:i,0\n")
+
+            out_alias = os.path.join(tmp, "out_alias")
+            res = pangene_analyze_gfa.analyze_gfa(gfa_path, csv_path, out_alias, pca_path=pca_path, ref_sample="REF_0")
+            self.assertEqual(res["n_annotated_samples"], 8)
+            self.assertEqual(res["unannotated_samples"], [])
+            with open(os.path.join(out_alias, "lineage_sample_table.tsv"), encoding="utf-8") as fh:
+                st = {r["sample_id"]: r for r in csv.DictReader(fh, delimiter="\t")}
+            self.assertEqual(st["INDEA_0"]["lineage"], "Indicine_EastAsian")
+            with open(os.path.join(out_alias, "top_pav_deletions.tsv"), encoding="utf-8") as fh:
+                pav = {r["gene"]: r for r in csv.DictReader(fh, delimiter="\t")}
+            self.assertIn("SKIDA1", pav)
+            self.assertNotIn("XGENE", pav)
+
     def test_euler_slurm_rules_and_syntax(self):
         # Compile all python scripts cleanly
         for name in ("pangene_prepare_panproteome.py", "pangene_analyze_gfa.py", "pangene_validate_paf.py", "pangene_filter_paf.py"):
