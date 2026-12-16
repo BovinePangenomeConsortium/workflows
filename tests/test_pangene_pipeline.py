@@ -861,6 +861,188 @@ class TestPangenePipeline(unittest.TestCase):
             self.assertEqual(ects[0]["n_haplotypes"], "3")
             by_g = {r["gene"]: r for r in ects}
             self.assertEqual(by_g["MISREF"]["event_class"], "ref_placement_anomaly")
+            # New general CN outputs exist with valid headers even with 0 multi-copy CNVs
+            for fname in (
+                "gene_copy_number_summary.tsv",
+                "cnv_modules.tsv",
+                "cnv_sample_pca.tsv",
+                "cnv_pca_loadings.tsv",
+                "gene_copy_number_matrix.tsv.gz",
+            ):
+                self.assertTrue(os.path.exists(os.path.join(outdir, fname)), msg=fname)
+            with open(os.path.join(outdir, "cnv_modules.tsv"), encoding="utf-8") as fh:
+                hdr = fh.readline().strip().split("\t")
+                self.assertIn("module_label", hdr)
+
+    def test_cn_quantification_math_helpers(self):
+        # chi2_sf known critical values (p ~ 0.05) and boundaries
+        self.assertAlmostEqual(pangene_analyze_gfa.chi2_sf(3.8414588, 1), 0.05, delta=1e-3)
+        self.assertAlmostEqual(pangene_analyze_gfa.chi2_sf(12.591587, 6), 0.05, delta=1e-3)
+        self.assertEqual(pangene_analyze_gfa.chi2_sf(0.0, 3), 1.0)
+        self.assertLess(pangene_analyze_gfa.chi2_sf(500.0, 1), 1e-10)
+
+        # kruskal_wallis exact separation vs invariant
+        _, p_sep, eps_sep = pangene_analyze_gfa.kruskal_wallis([1, 1, 1, 1, 2, 2, 2, 2], ["A", "A", "A", "A", "B", "B", "B", "B"])
+        self.assertLess(p_sep, 0.05)
+        self.assertGreater(eps_sep, 0.8)
+        _, p_flat, eps_flat = pangene_analyze_gfa.kruskal_wallis([1, 1, 1, 1], ["A", "A", "B", "B"])
+        self.assertEqual(p_flat, 1.0)
+        self.assertEqual(eps_flat, 0.0)
+
+        # bh_fdr monotonicity & bounds
+        pvals = [0.001, 0.04, 0.02, 0.5]
+        qvals = pangene_analyze_gfa.bh_fdr(pvals)
+        self.assertEqual(len(qvals), 4)
+        self.assertLessEqual(qvals[0], qvals[2])
+        self.assertLessEqual(qvals[2], qvals[1])
+        self.assertLessEqual(qvals[1], qvals[3])
+        for p, q in zip(pvals, qvals):
+            self.assertGreaterEqual(q, p)
+            self.assertLessEqual(q, 1.0)
+
+        # balanced_eta2_and_max_pair_vst invariance to sample-size imbalance
+        eta_small, pv_small, pair_small = pangene_analyze_gfa.balanced_eta2_and_max_pair_vst(
+            [1, 2, 2, 3] * 1 + [2, 3, 3, 4] * 1,
+            ["Tau"] * 4 + ["Ind"] * 4,
+        )
+        eta_imbal, pv_imbal, pair_imbal = pangene_analyze_gfa.balanced_eta2_and_max_pair_vst(
+            [1, 2, 2, 3] * 10 + [2, 3, 3, 4] * 1,
+            ["Tau"] * 40 + ["Ind"] * 4,
+        )
+        self.assertAlmostEqual(eta_small, eta_imbal, places=10)
+        self.assertAlmostEqual(pv_small, pv_imbal, places=10)
+        self.assertEqual(pair_small, pair_imbal)
+
+        # Nested eta^2 jump additivity: d_gen + d_sp + d_sub + d_lin == eta_lin
+        vals = [3, 3, 2, 2, 1, 1, 1, 2, 3, 3, 1, 1]
+        lins = [
+            "Bubalus_River", "Bubalus_River", "Bison", "Yak",
+            "Bibos", "Bibos", "Taurine_European", "Taurine_African",
+            "Indicine_SA_Am", "Indicine_EastAsian", "Sanga_African", "Taurine_European",
+        ]
+        tax = [pangene_analyze_gfa.map_taxonomic_levels(l) for l in lins]
+        eta_gen = pangene_analyze_gfa.sample_eta2(vals, [t[0] for t in tax])
+        eta_sp = pangene_analyze_gfa.sample_eta2(vals, [t[1] for t in tax])
+        eta_sub = pangene_analyze_gfa.sample_eta2(vals, [t[2] for t in tax])
+        eta_lin = pangene_analyze_gfa.sample_eta2(vals, lins)
+        self.assertLessEqual(eta_gen, eta_sp + 1e-12)
+        self.assertLessEqual(eta_sp, eta_sub + 1e-12)
+        self.assertLessEqual(eta_sub, eta_lin + 1e-12)
+        d_gen = eta_gen
+        d_sp = max(0.0, eta_sp - eta_gen)
+        d_sub = max(0.0, eta_sub - eta_sp)
+        d_lin = max(0.0, eta_lin - eta_sub)
+        self.assertAlmostEqual(d_gen + d_sp + d_sub + d_lin, eta_lin, places=10)
+
+    def test_general_cn_quantification_modules_and_pca(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gfa_path = os.path.join(tmp, "cn_multi.gfa")
+            meta_csv = os.path.join(tmp, "meta.csv")
+            out1 = os.path.join(tmp, "out1")
+            out2 = os.path.join(tmp, "out2")
+
+            # 24 haplotypes across 6 lineages spanning genus, species, subspecies
+            samples = [
+                ("REF", "0", "F", "Bos taurus", "Taurine", "Hereford", "All", "Y"),
+                ("TE1", "0", "F", "Bos taurus", "Taurine", "Angus", "All", ""),
+                ("TE2", "0", "F", "Bos taurus", "Taurine", "Holstein", "All", ""),
+                ("TE3", "0", "M", "Bos taurus", "Taurine", "Simmental", "All", ""),
+                ("TA1", "0", "F", "Bos taurus", "Taurine", "Ndama", "All", ""),
+                ("TA2", "0", "F", "Bos taurus", "Taurine", "Muturu", "All", ""),
+                ("TA3", "0", "F", "Bos taurus", "Taurine", "Lagune", "All", ""),
+                ("TA4", "0", "M", "Bos taurus", "Taurine", "Ndama", "All", ""),
+                ("IN1", "0", "F", "Bos taurus", "Indicine", "Gyr", "All", ""),
+                ("IN2", "0", "F", "Bos taurus", "Indicine", "Nelore", "All", ""),
+                ("IN3", "0", "F", "Bos taurus", "Indicine", "Sahiwal", "All", ""),
+                ("IN4", "0", "F", "Bos taurus", "Indicine", "Brahman", "All", ""),
+                ("BU1", "0", "F", "Bubalus bubalis", "River", "Murrah", "All", ""),
+                ("BU2", "0", "F", "Bubalus bubalis", "River", "Murrah", "All", ""),
+                ("BU3", "0", "F", "Bubalus bubalis", "River", "Nili Ravi", "All", ""),
+                ("BU4", "0", "F", "Bubalus bubalis", "River", "Jaffarabadi", "All", ""),
+                ("BI1", "0", "F", "Bison bison", "", "Plains Bison", "All", ""),
+                ("BI2", "0", "F", "Bison bison", "", "Plains Bison", "All", ""),
+                ("BI3", "0", "F", "Bison bison", "", "Wood Bison", "All", ""),
+                ("BI4", "0", "F", "Bison bison", "", "Plains Bison", "All", ""),
+                ("YK1", "0", "F", "Bos grunniens", "", "Yak", "All", ""),
+                ("YK2", "0", "F", "Bos grunniens", "", "Yak", "All", ""),
+                ("YK3", "0", "F", "Bos grunniens", "", "Yak", "All", ""),
+                ("YK4", "0", "F", "Bos grunniens", "", "Yak", "All", ""),
+            ]
+            with open(meta_csv, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["Animal ID", "Haplotype", "Sex", "Species", "Subspecies", "Breed", "Graphs", "Reference annotation"])
+                w.writerows(samples)
+
+            bub_cnvs = ["BUB_C1", "BUB_C2", "BUB_C3", "BUB_C4"]
+            ind_cnvs = ["IND_C1", "IND_C2", "IND_C3", "IND_C4"]
+            bis_cnvs = ["BIS_C1", "BIS_C2", "BIS_C3", "BIS_C4"]
+            tau_cnvs = ["TAU_C1", "TAU_C2", "TAU_C3", "TAU_C4"]
+            anchors = ["INVARIANT", "PAVONLY", "FL_END"]
+            all_chr1 = anchors + bub_cnvs + ind_cnvs + bis_cnvs + tau_cnvs
+
+            with open(gfa_path, "w", encoding="utf-8") as fh:
+                for g in all_chr1 + ["XCNV"]:
+                    fh.write(f"S\t{g}\t*\tLN:i:500\tng:i:24\tnc:i:24\tc1:i:24\tc2:i:0\tpp:Z:{g}:P1\n")
+                for aid, hap, sex, sp, sub, *_ in samples:
+                    is_bub = (sp == "Bubalus bubalis")
+                    is_bis = (sp == "Bison bison")
+                    is_ind = (sub == "Indicine")
+                    is_tau = (sub == "Taurine")
+                    w1 = [">INVARIANT"]
+                    if not is_bub:
+                        w1.append(">PAVONLY")
+                    for g in bub_cnvs:
+                        w1.extend([f">{g}"] * (3 if is_bub else 1))
+                    for g in ind_cnvs:
+                        w1.extend([f">{g}"] * (3 if is_ind else 1))
+                    for g in bis_cnvs:
+                        w1.extend([f">{g}"] * (2 if is_bis else 1))
+                    for g in tau_cnvs:
+                        w1.extend([f">{g}"] * (2 if is_tau else 1))
+                    w1.append(">FL_END")
+                    lf1 = ",".join(["0"] * len(w1))
+                    fh.write(f"W\t{aid}\t{hap}\t1\t1\t10000\t{''.join(w1)}\tlf:B:i,{lf1}\n")
+                    if sex != "M":
+                        # All X-bearing haps have exactly 1 copy of XCNV; males lack ChrX
+                        fh.write(f"W\t{aid}\t{hap}\tX\t1\t1000\t>XCNV\tlf:B:i,0\n")
+
+            sum1 = pangene_analyze_gfa.analyze_gfa(gfa_path, meta_csv, out1, ref_sample="REF_0")
+            sum2 = pangene_analyze_gfa.analyze_gfa(gfa_path, meta_csv, out2, ref_sample="REF_0")
+
+            self.assertEqual(sum1["counts"]["cnv_multicopy_total"], 16)
+            self.assertEqual(sum1["counts"]["cnv_multicopy_kw_fdr05"], 16)
+            self.assertGreaterEqual(sum1["counts"]["cnv_bovinae_modules"], 2)
+            self.assertEqual(sum1["cn_analysis"]["cn_regime_counts"]["invariant"], 3)  # INVARIANT, FL_END, XCNV
+            self.assertEqual(sum1["cn_analysis"]["cn_regime_counts"]["pav_dominated"], 1)
+
+            # Check gzipped matrix includes every segment
+            with gzip.open(os.path.join(out1, "gene_copy_number_matrix.tsv.gz"), "rt", encoding="utf-8") as fh:
+                mrows = {r["gene"]: r for r in csv.DictReader(fh, delimiter="\t")}
+            self.assertEqual(len(mrows), len(all_chr1) + 1)
+            self.assertEqual(mrows["INVARIANT"]["cn_regime"], "invariant")
+            self.assertEqual(mrows["XCNV"]["cn_regime"], "invariant")
+            self.assertEqual(mrows["PAVONLY"]["cn_regime"], "pav_dominated")
+            self.assertEqual(mrows["BUB_C1"]["BU1_0"], "3")
+            self.assertEqual(mrows["BUB_C1"]["REF_0"], "1")
+
+            # Check gene_copy_number_summary.tsv rankings and dominant levels
+            with open(os.path.join(out1, "gene_copy_number_summary.tsv"), encoding="utf-8") as fh:
+                srows = {r["gene"]: r for r in csv.DictReader(fh, delimiter="\t")}
+            self.assertNotIn("XCNV", srows)
+            self.assertNotIn("INVARIANT", srows)
+            self.assertEqual(srows["BUB_C1"]["cn_regime"], "low_copy_cnv")
+            self.assertEqual(srows["BUB_C1"]["dominant_level"], "genus_Bubalus")
+            self.assertEqual(srows["BIS_C1"]["dominant_level"], "species_Bovina")
+            self.assertEqual(srows["IND_C1"]["dominant_level"], "subspecies_BosTaurus")
+            self.assertNotEqual(srows["BUB_C1"]["bovinae_module"], "")
+            self.assertNotEqual(srows["BUB_C1"]["nearest_bovinae_module"], "")
+
+            # Verify determinism across repeated runs
+            for fname in ("gene_copy_number_summary.tsv", "cnv_modules.tsv", "cnv_sample_pca.tsv", "cnv_pca_loadings.tsv"):
+                with open(os.path.join(out1, fname), encoding="utf-8") as f1, open(os.path.join(out2, fname), encoding="utf-8") as f2:
+                    t1, t2 = f1.read(), f2.read()
+                    self.assertTrue(len(t1) > 0, msg=fname)
+                    self.assertEqual(t1, t2, msg=fname)
 
 
 if __name__ == "__main__":

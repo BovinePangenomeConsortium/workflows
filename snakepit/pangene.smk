@@ -531,6 +531,11 @@ rule pangene_lineage_analysis:
         allelic_splits="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}/allelic_splits.tsv",
         ectopic="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}/ectopic_translocations.tsv",
         inversions="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}/lineage_inversions.tsv",
+        cn_summary="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}/gene_copy_number_summary.tsv",
+        cn_modules="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}/cnv_modules.tsv",
+        cn_pca="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}/cnv_sample_pca.tsv",
+        cn_pca_loadings="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}/cnv_pca_loadings.tsv",
+        cn_matrix="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}/gene_copy_number_matrix.tsv.gz",
     params:
         outdir=lambda wildcards, output: str(Path(output.summary).parent),
         ref_sample=lambda wildcards: pangene_cfg("ref_sample", "85D7A68E_0"),
@@ -625,6 +630,11 @@ rule pangene_lineage_analysis_tiered:
         allelic_splits="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}.{tier}/allelic_splits.tsv",
         ectopic="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}.{tier}/ectopic_translocations.tsv",
         inversions="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}.{tier}/lineage_inversions.tsv",
+        cn_summary="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}.{tier}/gene_copy_number_summary.tsv",
+        cn_modules="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}.{tier}/cnv_modules.tsv",
+        cn_pca="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}.{tier}/cnv_sample_pca.tsv",
+        cn_pca_loadings="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}.{tier}/cnv_pca_loadings.tsv",
+        cn_matrix="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}.{tier}/gene_copy_number_matrix.tsv.gz",
     params:
         outdir=lambda wildcards, output: str(Path(output.summary).parent),
         ref_sample=lambda wildcards: pangene_cfg("ref_sample", "85D7A68E_0"),
@@ -711,6 +721,7 @@ rule pangene_bundle:
                     "n_annotated_samples": v.get("n_annotated_samples"),
                     "unannotated_samples": v.get("unannotated_samples"),
                     "counts": v.get("counts"),
+                    "cn_analysis": v.get("cn_analysis"),
                 }
                 for k, v in tier_summaries.items()
             },

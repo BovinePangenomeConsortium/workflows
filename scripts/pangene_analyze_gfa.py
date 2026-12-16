@@ -12,6 +12,11 @@ Outputs in --outdir:
   - ectopic_translocations.tsv
   - lineage_novel_edges.tsv
   - lineage_lf_disruptions.tsv
+  - gene_copy_number_summary.tsv
+  - cnv_modules.tsv
+  - cnv_sample_pca.tsv
+  - cnv_pca_loadings.tsv
+  - gene_copy_number_matrix.tsv.gz
   - summary.json
 """
 
@@ -19,15 +24,42 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import json
 import math
 import os
+import random
 import re
 from collections import Counter, defaultdict
 from itertools import chain
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 AUTOSOMES = {str(i) for i in range(1, 30)}
+
+LINEAGE_ORDER = [
+    "Bubalus_River",
+    "Bubalus_Swamp",
+    "Bison",
+    "Yak",
+    "Bibos",
+    "Indicine_SA_Am",
+    "Indicine_EastAsian",
+    "Indicine_African",
+    "Sanga_African",
+    "Taurine_African",
+    "Taurine_EastAsian",
+    "Taurine_European",
+]
+GRP7_ORDER = ["Bubalus", "Bison", "Yak", "Bibos", "Indicine", "Sanga", "Taurine"]
+BT7_ORDER = [
+    "Indicine_SA_Am",
+    "Indicine_EastAsian",
+    "Indicine_African",
+    "Sanga_African",
+    "Taurine_African",
+    "Taurine_EastAsian",
+    "Taurine_European",
+]
 
 IND_EA_BREEDS = {
     "Leiqiong", "Dabieshan", "Jinjiang", "Xiangxi", "Weizhou",
@@ -125,6 +157,487 @@ def fisher_exact_2x2(a: int, b: int, c: int, d: int) -> float:
         if px <= p0 * (1.0 + 1e-12):
             p += px
     return min(1.0, p)
+
+
+def chi2_sf(x: float, df: int) -> float:
+    """Upper-tail chi-square survival probability P(chi2_df >= x) via incomplete gamma."""
+    if x <= 0.0 or df <= 0:
+        return 1.0
+    a = df / 2.0
+    z = x / 2.0
+    if z < a + 1.0:
+        ap = a
+        term = 1.0 / a
+        total = term
+        for _ in range(300):
+            ap += 1.0
+            term *= z / ap
+            total += term
+            if abs(term) < abs(total) * 1e-14:
+                break
+        p_low = total * math.exp(-z + a * math.log(z) - math.lgamma(a))
+        return max(0.0, min(1.0, 1.0 - p_low))
+    b = z + 1.0 - a
+    c = 1e30
+    d = 1.0 / b if abs(b) > 1e-30 else 1e30
+    h = d
+    for i in range(1, 300):
+        an = -i * (i - a)
+        b += 2.0
+        d = an * d + b
+        if abs(d) < 1e-30:
+            d = 1e-30
+        c = b + an / c
+        if abs(c) < 1e-30:
+            c = 1e-30
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-14:
+            break
+    return max(0.0, min(1.0, math.exp(-z + a * math.log(z) - math.lgamma(a)) * h))
+
+
+def kruskal_wallis(vals: List[int], groups: List[str]) -> Tuple[float, float, float]:
+    """Tie-corrected Kruskal-Wallis H, chi2 p-value, and epsilon-squared effect size."""
+    pairs = [(v, g) for v, g in zip(vals, groups) if g]
+    n = len(pairs)
+    if n < 3:
+        return 0.0, 1.0, 0.0
+    g_counts = Counter(g for _, g in pairs)
+    k = len(g_counts)
+    if k < 2:
+        return 0.0, 1.0, 0.0
+    pairs.sort(key=lambda t: t[0])
+    rank_sums: Dict[str, float] = defaultdict(float)
+    tie_corr = 0.0
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and pairs[j][0] == pairs[i][0]:
+            j += 1
+        avg_r = 0.5 * (i + 1 + j)
+        for m in range(i, j):
+            rank_sums[pairs[m][1]] += avg_r
+        t = j - i
+        if t > 1:
+            tie_corr += t * (t * t - 1)
+        i = j
+    denom_tie = 1.0 - tie_corr / (n * (n * n - 1)) if n > 1 else 0.0
+    if denom_tie <= 0.0:
+        return 0.0, 1.0, 0.0
+    h_raw = (12.0 / (n * (n + 1))) * sum((rank_sums[g] ** 2) / c for g, c in g_counts.items()) - 3.0 * (n + 1)
+    h_stat = max(0.0, h_raw / denom_tie)
+    eps2 = max(0.0, (h_stat - k + 1.0) / (n - k)) if n > k else 0.0
+    return h_stat, chi2_sf(h_stat, k - 1), eps2
+
+
+def bh_fdr(pvals: List[float]) -> List[float]:
+    """Benjamini-Hochberg FDR q-values preserving input order."""
+    m = len(pvals)
+    if m == 0:
+        return []
+    order = sorted(range(m), key=lambda idx: pvals[idx])
+    qvals = [1.0] * m
+    prev = 1.0
+    for rank in range(m - 1, -1, -1):
+        idx = order[rank]
+        val = min(1.0, prev, pvals[idx] * m / (rank + 1))
+        qvals[idx] = val
+        prev = val
+    return qvals
+
+
+def sample_eta2(vals: List[int], groups: List[str]) -> float:
+    """Standard sample-weighted ANOVA eta^2 (SS_between / SS_total)."""
+    pairs = [(v, g) for v, g in zip(vals, groups) if g]
+    n = len(pairs)
+    if n < 2:
+        return 0.0
+    mu = sum(v for v, _ in pairs) / n
+    ss_tot = sum((v - mu) ** 2 for v, _ in pairs)
+    if ss_tot <= 0.0:
+        return 0.0
+    by_g: Dict[str, List[int]] = defaultdict(list)
+    for v, g in pairs:
+        by_g[g].append(v)
+    if len(by_g) < 2:
+        return 0.0
+    ss_between = sum(len(vs) * (sum(vs) / len(vs) - mu) ** 2 for vs in by_g.values())
+    return max(0.0, min(1.0, ss_between / ss_tot))
+
+
+def balanced_eta2_and_max_pair_vst(vals: List[int], groups: List[str]) -> Tuple[float, float, str]:
+    """Equal-weight group V_ST/eta^2 and max pairwise balanced V_ST across groups with n>=2."""
+    by_g: Dict[str, List[int]] = defaultdict(list)
+    for v, g in zip(vals, groups):
+        if g:
+            by_g[g].append(v)
+    active = {g: vs for g, vs in by_g.items() if len(vs) >= 2}
+    if len(active) < 2:
+        return 0.0, 0.0, ""
+    means = {g: sum(vs) / len(vs) for g, vs in active.items()}
+    vpop = {g: sum((v - means[g]) ** 2 for v in vs) / len(vs) for g, vs in active.items()}
+    k = len(active)
+    mu_bal = sum(means.values()) / k
+    vb = sum((m - mu_bal) ** 2 for m in means.values()) / k
+    vw = sum(vpop.values()) / k
+    eta2_bal = vb / (vb + vw) if (vb + vw) > 0.0 else 0.0
+
+    gnames = sorted(active.keys())
+    max_pv = 0.0
+    best_pair = ""
+    for i in range(k):
+        for j in range(i + 1, k):
+            ga, gb = gnames[i], gnames[j]
+            pvb = 0.25 * (means[ga] - means[gb]) ** 2
+            pvw = 0.5 * (vpop[ga] + vpop[gb])
+            pv = pvb / (pvb + pvw) if (pvb + pvw) > 0.0 else 0.0
+            if pv > max_pv:
+                max_pv = pv
+                best_pair = f"{ga}_vs_{gb}"
+    return eta2_bal, max_pv, best_pair
+
+
+def map_taxonomic_levels(lineage: str) -> Tuple[str, str, str, str, str]:
+    """Map lineage label to nested Bovinae taxonomic partitions: (genus, species_grp, grp7, bt_sub3, bt_tvi)."""
+    if lineage.startswith("Bubalus_"):
+        return "Bubalus", "Bubalus", "Bubalus", "", ""
+    if lineage == "Bubalus":
+        return "Bubalus", "Bubalus", "Bubalus", "", ""
+    if lineage in {"Bison", "Yak", "Bibos"}:
+        return "Bovina", lineage, lineage, "", ""
+    if lineage.startswith("Taurine_"):
+        return "Bovina", "Bos_taurus", "Taurine", "Taurine", "Taurine"
+    if lineage.startswith("Indicine_"):
+        return "Bovina", "Bos_taurus", "Indicine", "Indicine", "Indicine"
+    if lineage.startswith("Sanga_"):
+        return "Bovina", "Bos_taurus", "Sanga", "Sanga", ""
+    return "Bovina", lineage or "Other", lineage or "Other", "", ""
+
+
+def _zscore_vec(vec: List[float]) -> List[float]:
+    n = len(vec)
+    if n == 0:
+        return []
+    mu = sum(vec) / n
+    sd = math.sqrt(sum((x - mu) ** 2 for x in vec) / n)
+    if sd <= 1e-12:
+        return [0.0] * n
+    return [(x - mu) / sd for x in vec]
+
+
+def _norm_vec(vec: List[float]) -> List[float]:
+    nrm = math.sqrt(sum(x * x for x in vec))
+    if nrm <= 1e-12:
+        return [0.0] * len(vec)
+    return [x / nrm for x in vec]
+
+
+def spherical_kmeans_corr(
+    z_vecs: List[List[float]], k: int, seed: int = 42, n_init: int = 12
+) -> Tuple[List[int], List[List[float]], float, List[float]]:
+    """Deterministic spherical k-means++ (Pearson correlation distance on z-scored vectors)."""
+    n = len(z_vecs)
+    if n == 0:
+        return [], [], 0.0, []
+    d = len(z_vecs[0])
+    xn = [_norm_vec(v) for v in z_vecs]
+    k = max(1, min(k, n))
+    if k == 1:
+        cent = _norm_vec([sum(v[t] for v in xn) / n for t in range(d)])
+        return [0] * n, [cent], 0.0, [0.0] * n
+
+    rng = random.Random(seed)
+    best_inertia = 1e30
+    best_assign = [0] * n
+    best_cents = [xn[0]] * k
+
+    for _ in range(n_init):
+        cents = [xn[rng.randrange(n)]]
+        for _c in range(1, k):
+            dists = [max(0.0, min(1.0 - sum(a * b for a, b in zip(x, c)) for c in cents)) for x in xn]
+            tot = sum(dists)
+            if tot <= 1e-12:
+                cents.append(xn[rng.randrange(n)])
+                continue
+            target = rng.random() * tot
+            acc = 0.0
+            chosen = n - 1
+            for idx, dv in enumerate(dists):
+                acc += dv
+                if acc >= target:
+                    chosen = idx
+                    break
+            cents.append(xn[chosen])
+
+        assign = [-1] * n
+        for _it in range(60):
+            changed = False
+            for i, x in enumerate(xn):
+                best_j = max(range(k), key=lambda j: sum(a * b for a, b in zip(x, cents[j])))
+                if best_j != assign[i]:
+                    assign[i] = best_j
+                    changed = True
+            if not changed:
+                break
+            counts = Counter(assign)
+            for j in range(k):
+                if counts[j] == 0:
+                    far_i = min(range(n), key=lambda idx: sum(a * b for a, b in zip(xn[idx], cents[assign[idx]])))
+                    assign[far_i] = j
+            for j in range(k):
+                members = [xn[i] for i in range(n) if assign[i] == j]
+                if members:
+                    mean_v = [sum(v[t] for v in members) / len(members) for t in range(d)]
+                    cents[j] = _norm_vec(mean_v)
+
+        inertia = sum(1.0 - sum(a * b for a, b in zip(xn[i], cents[assign[i]])) for i in range(n))
+        if inertia < best_inertia:
+            best_inertia = inertia
+            best_assign = assign[:]
+            best_cents = [c[:] for c in cents]
+
+    by_c: Dict[int, List[int]] = defaultdict(list)
+    for i, c in enumerate(best_assign):
+        by_c[c].append(i)
+    sils = [0.0] * n
+    if len(by_c) >= 2:
+        for i in range(n):
+            ci = best_assign[i]
+            xi = xn[i]
+            same = by_c[ci]
+            if len(same) > 1:
+                a = sum(1.0 - sum(p * q for p, q in zip(xi, xn[j])) for j in same if j != i) / (len(same) - 1)
+            else:
+                a = 0.0
+            b = min(
+                sum(1.0 - sum(p * q for p, q in zip(xi, xn[j])) for j in members) / len(members)
+                for c, members in by_c.items()
+                if c != ci and members
+            )
+            denom = max(a, b)
+            sils[i] = (b - a) / denom if denom > 0.0 else 0.0
+    mean_sil = sum(sils) / n if n > 0 else 0.0
+    return best_assign, best_cents, mean_sil, sils
+
+
+def cluster_cn_profiles(
+    sig_records: List[dict],
+    all_records: List[dict],
+    group_order: List[str],
+    vec_key: str,
+    target_k: int,
+    scope_name: str,
+    scope_prefix: str,
+    effect_key: str,
+) -> Tuple[List[dict], Dict[str, Tuple[str, str, float]]]:
+    """Cluster significant gene CN profiles into correlated modules and score nearest module for all CNVs."""
+    active_groups = [g for g in group_order if any(g in r[vec_key] for r in sig_records)]
+    if len(active_groups) < 2 or len(sig_records) < 4:
+        return [], {}
+
+    def _profile_z(rec: dict) -> Optional[List[float]]:
+        mp = rec[vec_key]
+        obs = [mp[g] for g in active_groups if g in mp]
+        if len(obs) < 2:
+            return None
+        fill = sum(obs) / len(obs)
+        raw = [mp.get(g, fill) for g in active_groups]
+        z = _zscore_vec(raw)
+        if sum(abs(x) for x in z) <= 1e-12:
+            return None
+        return z
+
+    fit_recs: List[dict] = []
+    fit_z: List[List[float]] = []
+    for rec in sig_records:
+        z = _profile_z(rec)
+        if z is not None:
+            fit_recs.append(rec)
+            fit_z.append(z)
+
+    if len(fit_recs) < 4:
+        return [], {}
+
+    k = min(target_k, len(active_groups), max(2, len(fit_recs) // 4))
+    assign, raw_cents, mean_sil, _ = spherical_kmeans_corr(fit_z, k, seed=42, n_init=12)
+
+    raw_clusters: Dict[int, List[int]] = defaultdict(list)
+    for idx, cid in enumerate(assign):
+        raw_clusters[cid].append(idx)
+
+    # Sort clusters deterministically by (peak_group_idx, -size)
+    cluster_meta = []
+    d = len(active_groups)
+    for cid, idxs in raw_clusters.items():
+        mz = [sum(fit_z[i][t] for i in idxs) / len(idxs) for t in range(d)]
+        peak_idx = max(range(d), key=lambda t: mz[t])
+        cluster_meta.append((peak_idx, -len(idxs), cid, idxs, mz, raw_cents[cid]))
+    cluster_meta.sort(key=lambda t: (t[0], t[1]))
+
+    old_to_new_id: Dict[int, str] = {}
+    ordered_cents: List[Tuple[str, List[float]]] = []
+    module_rows: List[dict] = []
+    sig_assign_by_gene: Dict[str, str] = {}
+
+    for new_i, (peak_idx, _, old_cid, idxs, mz, cent) in enumerate(cluster_meta):
+        mod_id = f"{scope_prefix}{new_i + 1}"
+        old_to_new_id[old_cid] = mod_id
+        ordered_cents.append((mod_id, cent))
+        for rec_idx in idxs:
+            sig_assign_by_gene[fit_recs[rec_idx]["gene"]] = mod_id
+
+        high_groups = sorted(
+            [active_groups[t] for t in range(d) if mz[t] >= 0.70],
+            key=lambda grp: mz[active_groups.index(grp)],
+            reverse=True,
+        )
+        low_groups = sorted(
+            [active_groups[t] for t in range(d) if mz[t] <= -0.70],
+            key=lambda grp: mz[active_groups.index(grp)],
+        )
+        if high_groups and min(mz) <= -1.20 and len(high_groups) == 1 and low_groups:
+            mod_label = f"{mod_id}_{high_groups[0]}_high_{low_groups[0]}_low"
+        elif high_groups:
+            mod_label = f"{mod_id}_{'+'.join(high_groups[:2])}_high"
+        elif low_groups:
+            mod_label = f"{mod_id}_{'+'.join(low_groups[:2])}_low"
+        else:
+            mod_label = f"{mod_id}_{active_groups[peak_idx]}_high"
+
+        recs = [fit_recs[i] for i in idxs]
+        named_recs = sorted(
+            [r for r in recs if r["gene_class"] in {"Named", "Immune_Array"} and not r["gene"].startswith("LOC")],
+            key=lambda r: r[effect_key],
+            reverse=True,
+        )
+        if not named_recs:
+            named_recs = sorted(recs, key=lambda r: r[effect_key], reverse=True)
+
+        module_rows.append({
+            "scope": scope_name,
+            "module_id": mod_id,
+            "module_label": mod_label,
+            "n_genes": len(recs),
+            "n_named": sum(1 for r in recs if r["gene_class"] in {"Named", "Immune_Array"}),
+            "n_low_copy": sum(1 for r in recs if r["cn_regime"] == "low_copy_cnv"),
+            "n_moderate": sum(1 for r in recs if r["cn_regime"] == "moderate_cnv"),
+            "n_multicopy": sum(1 for r in recs if r["cn_regime"] == "multicopy_array"),
+            "mean_silhouette": f"{mean_sil:.4f}",
+            "high_groups": "; ".join(f"{grp}({mz[active_groups.index(grp)]:+.2f})" for grp in high_groups),
+            "low_groups": "; ".join(f"{grp}({mz[active_groups.index(grp)]:+.2f})" for grp in low_groups),
+            "centroid_zscores": " | ".join(f"{active_groups[t]}:{mz[t]:+.2f}" for t in range(d)),
+            "top_named_genes": ", ".join(r["gene"] for r in named_recs[:10]),
+        })
+
+    # Nearest module assignment & cosine r for every CNV record
+    gene_module_info: Dict[str, Tuple[str, str, float]] = {}
+    for rec in all_records:
+        g = rec["gene"]
+        z = _profile_z(rec)
+        if z is None or not ordered_cents:
+            gene_module_info[g] = ("", "", 0.0)
+            continue
+        zn = _norm_vec(z)
+        best_id = ""
+        best_r = -2.0
+        for mid, cent in ordered_cents:
+            r_val = sum(a * b for a, b in zip(zn, cent))
+            if r_val > best_r:
+                best_r = r_val
+                best_id = mid
+        assigned_id = sig_assign_by_gene.get(g, "")
+        gene_module_info[g] = (assigned_id, best_id, best_r)
+
+    return module_rows, gene_module_info
+
+
+def compute_cn_pca(
+    sample_ids: List[str],
+    gene_names: List[str],
+    cn_dict: Dict[str, Counter],
+    n_pcs: int = 5,
+    seed: int = 42,
+) -> Tuple[List[float], List[List[float]], List[List[Tuple[str, float]]]]:
+    """Pure-Python sample CN-PCA on log1p(cn) z-scored per gene via N x N Gram matrix."""
+    n = len(sample_ids)
+    if n < 3 or len(gene_names) < 2:
+        return [], [], []
+
+    mat: List[List[float]] = [[] for _ in range(n)]
+    kept_genes: List[str] = []
+    for g in gene_names:
+        vals = [math.log1p(cn_dict[g][sid]) for sid in sample_ids]
+        mu = sum(vals) / n
+        sd = math.sqrt(sum((v - mu) ** 2 for v in vals) / n)
+        if sd <= 1e-9:
+            continue
+        kept_genes.append(g)
+        inv_sd = 1.0 / sd
+        for i in range(n):
+            mat[i].append((vals[i] - mu) * inv_sd)
+
+    p = len(kept_genes)
+    if p < 2:
+        return [], [], []
+
+    inv_p = 1.0 / p
+    gram = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        mi = mat[i]
+        for j in range(i, n):
+            mj = mat[j]
+            dot = sum(a * b for a, b in zip(mi, mj)) * inv_p
+            gram[i][j] = dot
+            gram[j][i] = dot
+
+    tot_var = sum(gram[i][i] for i in range(n))
+    if tot_var <= 1e-12:
+        return [], [], []
+
+    k_pcs = min(n_pcs, n - 1, p)
+    gwork = [row[:] for row in gram]
+    var_pcts: List[float] = []
+    scores_by_pc: List[List[float]] = []
+    loadings_by_pc: List[List[Tuple[str, float]]] = []
+
+    for pc_idx in range(k_pcs):
+        rng = random.Random(seed + pc_idx)
+        v = [rng.random() - 0.5 for _ in range(n)]
+        vn = math.sqrt(sum(x * x for x in v))
+        v = [x / vn if vn > 1e-12 else 0.0 for x in v]
+        for _ in range(150):
+            w = [sum(gwork[i][j] * v[j] for j in range(n)) for i in range(n)]
+            wn = math.sqrt(sum(x * x for x in w))
+            if wn <= 1e-12:
+                break
+            w_norm = [x / wn for x in w]
+            diff = max(abs(w_norm[i] - v[i]) for i in range(n))
+            v = w_norm
+            if diff < 1e-10:
+                break
+        lam = sum(v[i] * sum(gwork[i][j] * v[j] for j in range(n)) for i in range(n))
+        if lam <= 1e-10:
+            break
+
+        raw_loads = [sum(mat[i][g_i] * v[i] for i in range(n)) for g_i in range(p)]
+        max_g_idx = max(range(p), key=lambda g_i: abs(raw_loads[g_i]))
+        if raw_loads[max_g_idx] < 0.0:
+            v = [-x for x in v]
+            raw_loads = [-x for x in raw_loads]
+
+        scale = math.sqrt(lam)
+        var_pcts.append(100.0 * lam / tot_var)
+        scores_by_pc.append([scale * x for x in v])
+        loadings_by_pc.append(list(zip(kept_genes, raw_loads)))
+
+        for i in range(n):
+            vi = v[i]
+            for j in range(n):
+                gwork[i][j] -= lam * vi * v[j]
+
+    return var_pcts, scores_by_pc, loadings_by_pc
 
 
 def assign_lineage(r: dict, pc: List[float], has_pca: bool) -> str:
@@ -1224,6 +1737,358 @@ def analyze_gfa(
     lf_rows.sort(key=lambda r: r["score"], reverse=True)
     write_tsv(os.path.join(outdir, "lineage_lf_disruptions.tsv"), lf_rows)
 
+    # 11. General Copy-Number Quantification, Taxonomic Decomposition, Module Clustering & CN-PCA
+    active_lineages_ordered = [l for l in LINEAGE_ORDER if l in lineages] + [
+        l for l in sorted(lineages) if l not in LINEAGE_ORDER
+    ]
+    sample_tax = {s: map_taxonomic_levels(samples[s]["lineage"]) for s in all_sids}
+
+    cn_summary_rows: List[dict] = []
+    multicopy_records: List[dict] = []
+    regime_counts: Counter = Counter()
+
+    cn_summary_cols = [
+        "gene", "gene_class", "chrom_class", "ref_chr", "ref_idx", "ref_CN", "LN",
+        "n_valid", "cn_regime", "min_cn", "median_cn", "mean_cn", "max_cn", "sd_cn",
+        "mode_cn", "n_non_modal", "n_states", "frac_cn0", "frac_cn1", "frac_cn2",
+        "frac_ge2", "frac_ge3", "cn_hist",
+        "kw_p_lineage", "kw_fdr_lineage", "kw_eps2_lineage",
+        "kw_p_grp7", "kw_fdr_grp7", "kw_eps2_grp7",
+        "kw_p_bt_lineage", "kw_fdr_bt_lineage", "kw_eps2_bt_lineage",
+        "kw_p_tvi", "kw_fdr_tvi", "kw_eps2_tvi",
+        "eta2_lineage", "eta2_bal_lineage", "eta2_bal_grp7", "eta2_bal_tvi",
+        "max_pair_vst", "max_pair_contrast",
+        "d_eta2_genus", "d_eta2_species", "d_eta2_subspecies", "d_eta2_fine_lineage",
+        "dominant_level",
+        "bovinae_module", "nearest_bovinae_module", "bovinae_module_r",
+        "bt_module", "nearest_bt_module", "bt_module_r",
+        "sources_present", "is_non_primary_only",
+        "grp7_means", "lineage_means",
+    ]
+
+    with gzip.open(os.path.join(outdir, "gene_copy_number_matrix.tsv.gz"), "wt", encoding="utf-8") as mf:
+        mw = csv.writer(mf, delimiter="\t", lineterminator="\n")
+        mw.writerow(["gene", "gene_class", "chrom_class", "ref_chr", "cn_regime"] + all_sids)
+
+        for g in sorted(all_genes):
+            vsids = valid_sids_for_gene(g)
+            gclass = classify_gene(g)
+            cclass = gene_chrom_class[g]
+            ref_pos = gene_primary_ref.get(g, ("NonRef", -1, "*"))
+            if not vsids:
+                regime_counts["no_valid_samples"] += 1
+                mw.writerow([g, gclass, cclass, ref_pos[0], "no_valid_samples"] + [cn[g][s] for s in all_sids])
+                continue
+
+            vals = [cn[g][s] for s in vsids]
+            n_val = len(vals)
+            mn_cn, mx_cn = min(vals), max(vals)
+            if mn_cn == mx_cn:
+                regime_counts["invariant"] += 1
+                mw.writerow([g, gclass, cclass, ref_pos[0], "invariant"] + [cn[g][s] for s in all_sids])
+                continue
+
+            c_hist = Counter(vals)
+            mode_cn, mode_n = sorted(c_hist.items(), key=lambda t: (-t[1], t[0]))[0]
+            n_non_modal = n_val - mode_n
+            n_ge2 = sum(1 for v in vals if v >= 2)
+            n_0 = sum(1 for v in vals if v == 0)
+            min_non_modal = min(4, max(2, n_val // 5))
+
+            if n_ge2 < min_non_modal:
+                reg = "pav_dominated" if n_0 >= min_non_modal else "rare_singleton"
+            elif n_non_modal < min_non_modal:
+                reg = "rare_singleton"
+            elif mx_cn <= 4:
+                reg = "low_copy_cnv"
+            elif mx_cn <= 10:
+                reg = "moderate_cnv"
+            else:
+                reg = "multicopy_array"
+
+            regime_counts[reg] += 1
+            mw.writerow([g, gclass, cclass, ref_pos[0], reg] + [cn[g][s] for s in all_sids])
+
+            svals = sorted(vals)
+            mid = n_val // 2
+            med_cn = svals[mid] if n_val % 2 == 1 else 0.5 * (svals[mid - 1] + svals[mid])
+            mean_cn = sum(vals) / n_val
+            sd_cn = math.sqrt(sum((v - mean_cn) ** 2 for v in vals) / n_val)
+            hist_str = ",".join(f"{k}:{c_hist[k]}" for k in sorted(c_hist))
+
+            g_lin = [samples[s]["lineage"] for s in vsids]
+            g_gen = [sample_tax[s][0] for s in vsids]
+            g_sp = [sample_tax[s][1] for s in vsids]
+            g_grp7 = [sample_tax[s][2] for s in vsids]
+            g_tvi = [sample_tax[s][4] for s in vsids]
+            g_bt_lin = [samples[s]["lineage"] if samples[s]["lineage"] in BT7_ORDER else "" for s in vsids]
+
+            _, p_lin, eps_lin = kruskal_wallis(vals, g_lin)
+            _, p_grp7, eps_grp7 = kruskal_wallis(vals, g_grp7)
+            _, p_bt, eps_bt = kruskal_wallis(vals, g_bt_lin)
+            _, p_tvi, eps_tvi = kruskal_wallis(vals, g_tvi)
+
+            eta_gen = sample_eta2(vals, g_gen)
+            eta_sp = sample_eta2(vals, g_sp)
+            eta_sub = sample_eta2(vals, g_grp7)
+            eta_lin = sample_eta2(vals, g_lin)
+            d_gen = eta_gen
+            d_sp = max(0.0, eta_sp - eta_gen)
+            d_sub = max(0.0, eta_sub - eta_sp)
+            d_lin = max(0.0, eta_lin - eta_sub)
+
+            eta_bal_lin, max_pv, max_pc = balanced_eta2_and_max_pair_vst(vals, g_lin)
+            eta_bal_grp7, _, _ = balanced_eta2_and_max_pair_vst(vals, g_grp7)
+            eta_bal_tvi, _, _ = balanced_eta2_and_max_pair_vst(vals, g_tvi)
+
+            by_l: Dict[str, List[int]] = defaultdict(list)
+            by_g7: Dict[str, List[int]] = defaultdict(list)
+            by_bt: Dict[str, List[int]] = defaultdict(list)
+            for v, s in zip(vals, vsids):
+                lin_s = samples[s]["lineage"]
+                by_l[lin_s].append(v)
+                by_g7[sample_tax[s][2]].append(v)
+                if lin_s in BT7_ORDER:
+                    by_bt[lin_s].append(v)
+
+            lin_means_dict = {l: sum(by_l[l]) / len(by_l[l]) for l in active_lineages_ordered if by_l[l]}
+            grp7_means_dict = {grp: sum(by_g7[grp]) / len(by_g7[grp]) for grp in GRP7_ORDER if by_g7[grp]}
+            if not grp7_means_dict:
+                grp7_means_dict = {grp: sum(vs) / len(vs) for grp, vs in sorted(by_g7.items())}
+            bt_means_dict = {grp: sum(by_bt[grp]) / len(by_bt[grp]) for grp in BT7_ORDER if by_bt[grp]}
+
+            cat_info = catalog.get(g, {})
+            row = {
+                "gene": g,
+                "gene_class": gclass,
+                "chrom_class": cclass,
+                "ref_chr": ref_pos[0],
+                "ref_idx": ref_pos[1],
+                "ref_CN": cn[g][effective_ref],
+                "LN": seg_info[g][0],
+                "n_valid": n_val,
+                "cn_regime": reg,
+                "min_cn": mn_cn,
+                "median_cn": f"{med_cn:.2f}",
+                "mean_cn": f"{mean_cn:.3f}",
+                "max_cn": mx_cn,
+                "sd_cn": f"{sd_cn:.3f}",
+                "mode_cn": mode_cn,
+                "n_non_modal": n_non_modal,
+                "n_states": len(c_hist),
+                "frac_cn0": f"{c_hist.get(0, 0) / n_val:.3f}",
+                "frac_cn1": f"{c_hist.get(1, 0) / n_val:.3f}",
+                "frac_cn2": f"{c_hist.get(2, 0) / n_val:.3f}",
+                "frac_ge2": f"{n_ge2 / n_val:.3f}",
+                "frac_ge3": f"{sum(1 for v in vals if v >= 3) / n_val:.3f}",
+                "cn_hist": hist_str,
+                "kw_p_lineage": p_lin,
+                "kw_fdr_lineage": 1.0,
+                "kw_eps2_lineage": eps_lin,
+                "kw_p_grp7": p_grp7,
+                "kw_fdr_grp7": 1.0,
+                "kw_eps2_grp7": eps_grp7,
+                "kw_p_bt_lineage": p_bt,
+                "kw_fdr_bt_lineage": 1.0,
+                "kw_eps2_bt_lineage": eps_bt,
+                "kw_p_tvi": p_tvi,
+                "kw_fdr_tvi": 1.0,
+                "kw_eps2_tvi": eps_tvi,
+                "eta2_lineage": eta_lin,
+                "eta2_bal_lineage": eta_bal_lin,
+                "eta2_bal_grp7": eta_bal_grp7,
+                "eta2_bal_tvi": eta_bal_tvi,
+                "max_pair_vst": max_pv,
+                "max_pair_contrast": max_pc,
+                "d_eta2_genus": d_gen,
+                "d_eta2_species": d_sp,
+                "d_eta2_subspecies": d_sub,
+                "d_eta2_fine_lineage": d_lin,
+                "dominant_level": "unstructured",
+                "bovinae_module": "",
+                "nearest_bovinae_module": "",
+                "bovinae_module_r": "",
+                "bt_module": "",
+                "nearest_bt_module": "",
+                "bt_module_r": "",
+                "sources_present": cat_info.get("sources_present", ""),
+                "is_non_primary_only": cat_info.get("is_non_primary_only", ""),
+                "grp7_means": " | ".join(f"{k}:{v:.2f}" for k, v in grp7_means_dict.items()),
+                "lineage_means": " | ".join(f"{k}:{v:.2f}" for k, v in lin_means_dict.items()),
+                "_grp7_dict": grp7_means_dict,
+                "_bt_dict": bt_means_dict,
+            }
+            cn_summary_rows.append(row)
+            if reg in {"low_copy_cnv", "moderate_cnv", "multicopy_array"}:
+                multicopy_records.append(row)
+
+    # Apply BH-FDR separately to multi-copy CNVs vs PAV/singleton tiers
+    other_cn_rows = [r for r in cn_summary_rows if r["cn_regime"] not in {"low_copy_cnv", "moderate_cnv", "multicopy_array"}]
+    for subset in (multicopy_records, other_cn_rows):
+        if not subset:
+            continue
+        for pcol, qcol in (
+            ("kw_p_lineage", "kw_fdr_lineage"),
+            ("kw_p_grp7", "kw_fdr_grp7"),
+            ("kw_p_bt_lineage", "kw_fdr_bt_lineage"),
+            ("kw_p_tvi", "kw_fdr_tvi"),
+        ):
+            qvals = bh_fdr([r[pcol] for r in subset])
+            for r, q in zip(subset, qvals):
+                r[qcol] = q
+
+    dom_level_counts: Counter = Counter()
+    for r in cn_summary_rows:
+        if r["kw_fdr_lineage"] < 0.05:
+            jumps = [
+                ("genus_Bubalus", r["d_eta2_genus"]),
+                ("species_Bovina", r["d_eta2_species"]),
+                ("subspecies_BosTaurus", r["d_eta2_subspecies"]),
+                ("fine_lineage", r["d_eta2_fine_lineage"]),
+            ]
+            r["dominant_level"] = max(jumps, key=lambda t: t[1])[0]
+        else:
+            r["dominant_level"] = "unstructured"
+        if r["cn_regime"] in {"low_copy_cnv", "moderate_cnv", "multicopy_array"}:
+            dom_level_counts[r["dominant_level"]] += 1
+
+    # Cluster significantly stratified multi-copy CNVs at Bovinae and within-Bos taurus scopes
+    sig_bov_recs = [r for r in multicopy_records if r["kw_fdr_grp7"] < 0.05]
+    bov_grp_order = [g for g in GRP7_ORDER if any(g in r["_grp7_dict"] for r in sig_bov_recs)]
+    if not bov_grp_order and sig_bov_recs:
+        bov_grp_order = sorted({k for r in sig_bov_recs for k in r["_grp7_dict"]})
+    bov_modules, bov_gene_map = cluster_cn_profiles(
+        sig_bov_recs,
+        multicopy_records,
+        bov_grp_order,
+        "_grp7_dict",
+        target_k=6,
+        scope_name="bovinae_7group",
+        scope_prefix="M",
+        effect_key="kw_eps2_grp7",
+    )
+
+    sig_bt_recs = [r for r in multicopy_records if r["kw_fdr_bt_lineage"] < 0.05]
+    bt_modules, bt_gene_map = cluster_cn_profiles(
+        sig_bt_recs,
+        multicopy_records,
+        BT7_ORDER,
+        "_bt_dict",
+        target_k=4,
+        scope_name="bos_taurus_7lineage",
+        scope_prefix="BT",
+        effect_key="kw_eps2_bt_lineage",
+    )
+
+    all_module_rows = bov_modules + bt_modules
+    cnv_module_cols = [
+        "scope", "module_id", "module_label", "n_genes", "n_named",
+        "n_low_copy", "n_moderate", "n_multicopy", "mean_silhouette",
+        "high_groups", "low_groups", "centroid_zscores", "top_named_genes",
+    ]
+    write_tsv(os.path.join(outdir, "cnv_modules.tsv"), all_module_rows, columns=cnv_module_cols)
+
+    # Sort and serialize gene_copy_number_summary.tsv
+    cn_summary_rows.sort(
+        key=lambda r: (
+            r["cn_regime"] in {"low_copy_cnv", "moderate_cnv", "multicopy_array"},
+            r["kw_fdr_lineage"] < 0.05,
+            r["eta2_bal_lineage"],
+            r["kw_eps2_lineage"],
+        ),
+        reverse=True,
+    )
+    formatted_cn_rows: List[dict] = []
+    for r in cn_summary_rows:
+        g = r["gene"]
+        bm, nbm, br = bov_gene_map.get(g, ("", "", 0.0))
+        btm, nbtm, btr = bt_gene_map.get(g, ("", "", 0.0))
+        formatted_cn_rows.append({
+            **{k: r[k] for k in cn_summary_cols},
+            "kw_p_lineage": f"{r['kw_p_lineage']:.2e}",
+            "kw_fdr_lineage": f"{r['kw_fdr_lineage']:.2e}",
+            "kw_eps2_lineage": f"{r['kw_eps2_lineage']:.4f}",
+            "kw_p_grp7": f"{r['kw_p_grp7']:.2e}",
+            "kw_fdr_grp7": f"{r['kw_fdr_grp7']:.2e}",
+            "kw_eps2_grp7": f"{r['kw_eps2_grp7']:.4f}",
+            "kw_p_bt_lineage": f"{r['kw_p_bt_lineage']:.2e}",
+            "kw_fdr_bt_lineage": f"{r['kw_fdr_bt_lineage']:.2e}",
+            "kw_eps2_bt_lineage": f"{r['kw_eps2_bt_lineage']:.4f}",
+            "kw_p_tvi": f"{r['kw_p_tvi']:.2e}",
+            "kw_fdr_tvi": f"{r['kw_fdr_tvi']:.2e}",
+            "kw_eps2_tvi": f"{r['kw_eps2_tvi']:.4f}",
+            "eta2_lineage": f"{r['eta2_lineage']:.4f}",
+            "eta2_bal_lineage": f"{r['eta2_bal_lineage']:.4f}",
+            "eta2_bal_grp7": f"{r['eta2_bal_grp7']:.4f}",
+            "eta2_bal_tvi": f"{r['eta2_bal_tvi']:.4f}",
+            "max_pair_vst": f"{r['max_pair_vst']:.4f}",
+            "d_eta2_genus": f"{r['d_eta2_genus']:.4f}",
+            "d_eta2_species": f"{r['d_eta2_species']:.4f}",
+            "d_eta2_subspecies": f"{r['d_eta2_subspecies']:.4f}",
+            "d_eta2_fine_lineage": f"{r['d_eta2_fine_lineage']:.4f}",
+            "bovinae_module": bm,
+            "nearest_bovinae_module": nbm,
+            "bovinae_module_r": f"{br:.4f}" if nbm else "",
+            "bt_module": btm,
+            "nearest_bt_module": nbtm,
+            "bt_module_r": f"{btr:.4f}" if nbtm else "",
+        })
+    write_tsv(os.path.join(outdir, "gene_copy_number_summary.tsv"), formatted_cn_rows, columns=cn_summary_cols)
+
+    # Haplotype CN-PCA on autosomal multi-copy CNVs (fallback to all non-ChrX if Autosome empty)
+    pca_genes = [r["gene"] for r in multicopy_records if r["chrom_class"] == "Autosome"]
+    if not pca_genes:
+        pca_genes = [r["gene"] for r in multicopy_records if r["chrom_class"] != "ChrX"]
+
+    bt_sids = [s for s in all_sids if samples[s]["species"] == "Bos taurus"]
+    pca_scopes = [("all_bovinae", all_sids)]
+    if len(bt_sids) >= 10:
+        pca_scopes.append(("bos_taurus", bt_sids))
+
+    pca_sample_rows: List[dict] = []
+    pca_loading_rows: List[dict] = []
+    pca_var_summary: Dict[str, List[float]] = {}
+
+    for scope_name, scope_sids in pca_scopes:
+        var_pcts, scores_by_pc, loadings_by_pc = compute_cn_pca(scope_sids, pca_genes, cn, n_pcs=5, seed=42)
+        pca_var_summary[scope_name] = [round(v, 3) for v in var_pcts]
+        for idx, sid in enumerate(scope_sids):
+            rec_s = samples[sid]
+            srow = {
+                "scope": scope_name,
+                "sample_id": sid,
+                "species": rec_s["species"],
+                "subspecies": rec_s["subspecies"],
+                "breed": rec_s["breed"],
+                "lineage": rec_s["lineage"],
+                "grp7": sample_tax[sid][2],
+            }
+            for pc_i in range(5):
+                srow[f"CN_PC{pc_i + 1}"] = f"{scores_by_pc[pc_i][idx]:.6f}" if pc_i < len(scores_by_pc) else "0.000000"
+            pca_sample_rows.append(srow)
+
+        for pc_i, loads in enumerate(loadings_by_pc):
+            pc_name = f"CN_PC{pc_i + 1}"
+            loads_sorted = sorted(loads, key=lambda t: t[1], reverse=True)
+            pos_top = [(g_name, val, "positive", rank_i + 1) for rank_i, (g_name, val) in enumerate(loads_sorted[:25]) if val > 0]
+            neg_top = [(g_name, val, "negative", rank_i + 1) for rank_i, (g_name, val) in enumerate(loads_sorted[-25:][::-1]) if val < 0]
+            for g_name, val, direction, rank_val in pos_top + neg_top:
+                pca_loading_rows.append({
+                    "scope": scope_name,
+                    "pc": pc_name,
+                    "var_explained_pct": f"{var_pcts[pc_i]:.3f}",
+                    "direction": direction,
+                    "rank": rank_val,
+                    "gene": g_name,
+                    "gene_class": classify_gene(g_name),
+                    "loading": f"{val:.6f}",
+                })
+
+    pca_sample_cols = ["scope", "sample_id", "species", "subspecies", "breed", "lineage", "grp7", "CN_PC1", "CN_PC2", "CN_PC3", "CN_PC4", "CN_PC5"]
+    pca_loading_cols = ["scope", "pc", "var_explained_pct", "direction", "rank", "gene", "gene_class", "loading"]
+    write_tsv(os.path.join(outdir, "cnv_sample_pca.tsv"), pca_sample_rows, columns=pca_sample_cols)
+    write_tsv(os.path.join(outdir, "cnv_pca_loadings.tsv"), pca_loading_rows, columns=pca_loading_cols)
+
     summary = {
         "gfa": gfa_path,
         "ref_sample": effective_ref,
@@ -1246,6 +2111,24 @@ def analyze_gfa(
             "ectopic_ref_placement_anomalies": sum(1 for r in ectopic_rows if r["event_class"] == "ref_placement_anomaly"),
             "lineage_novel_edges_reported": min(1500, len(novel_edge_rows)),
             "lineage_lf_disruptions": len(lf_rows),
+            "cn_variable_genes": len(cn_summary_rows),
+            "cnv_multicopy_total": len(multicopy_records),
+            "cnv_multicopy_kw_fdr05": sum(1 for r in multicopy_records if r["kw_fdr_lineage"] < 0.05),
+            "cnv_bovinae_modules": len(bov_modules),
+            "cnv_bt_modules": len(bt_modules),
+        },
+        "cn_analysis": {
+            "cn_regime_counts": dict(regime_counts),
+            "cnv_dominant_level_counts": dict(dom_level_counts),
+            "bovinae_modules": [
+                {"module_id": m["module_id"], "module_label": m["module_label"], "n_genes": m["n_genes"], "mean_silhouette": m["mean_silhouette"]}
+                for m in bov_modules
+            ],
+            "bt_modules": [
+                {"module_id": m["module_id"], "module_label": m["module_label"], "n_genes": m["n_genes"], "mean_silhouette": m["mean_silhouette"]}
+                for m in bt_modules
+            ],
+            "cnv_pca_var_explained_pct": pca_var_summary,
         },
     }
     with open(os.path.join(outdir, "summary.json"), "w", encoding="utf-8") as sf:
