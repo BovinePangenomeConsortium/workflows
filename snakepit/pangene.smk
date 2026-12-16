@@ -69,6 +69,69 @@ def outs_token_to_float(outs_wc):
     return float(int(outs_wc) / (10 ** (len(outs_wc) - 1)))
 
 
+def get_pangene_target_tiers(clustered_wc=None):
+    if clustered_wc == "unclustered":
+        return []
+    raw = pangene_cfg("target_tiers", None)
+    if raw is None:
+        return ["core", "curated", "inclusive"]
+    if isinstance(raw, str):
+        tiers = [t.strip() for t in raw.split(",") if t.strip() and t.strip().lower() != "none"]
+        return tiers
+    return [str(t).strip() for t in raw if str(t).strip()]
+
+
+def pangene_target_outputs():
+    graph = str(pangene_cfg("target_graph", "Bovinae"))
+    if graph not in graph_choices and graph_choices:
+        graph = graph_choices[0]
+    peptides = pangene_cfg("target_peptides", None)
+    if not peptides:
+        panprots = list(config.get("panproteomes", {}).keys())
+        peps = list(config.get("peptides", {}).keys())
+        peptides = (panprots[0] if panprots else (peps[0] if peps else "ARS_UCD2.0_Ensembl"))
+    clustered = str(pangene_cfg("target_clustered", "clustered"))
+    return [
+        f"analyses/pangene/results/{graph}.{peptides}.{clustered}/bundle_manifest.json",
+        f"analyses/pangene/results/{graph}.{peptides}.{clustered}.tar.gz",
+    ]
+
+
+def get_pangene_bundle_inputs(wildcards):
+    deps = {
+        "gfa": [],
+        "tsv": [],
+        "call": [],
+        "summary": [],
+        "tier_catalog": [],
+        "panproteome_qc": [],
+        "cluster_qc": [],
+        "cluster_splits": [],
+        "cluster_catalog": [],
+    }
+    tiers = get_pangene_target_tiers(wildcards.clustered)
+    if tiers:
+        for tier in tiers:
+            deps["gfa"].append(f"analyses/pangene/{wildcards.graph}.{wildcards.peptides}.{wildcards.clustered}.{tier}.gfa")
+            deps["tsv"].append(f"analyses/pangene/{wildcards.graph}.{wildcards.peptides}.{wildcards.clustered}.{tier}.tsv")
+            deps["call"].append(f"analyses/pangene/{wildcards.graph}.{wildcards.peptides}.{wildcards.clustered}.{tier}.call")
+            deps["summary"].append(f"analyses/pangene/lineage_events/{wildcards.graph}.{wildcards.peptides}.{wildcards.clustered}.{tier}/summary.json")
+            deps["tier_catalog"].append(f"analyses/pangene/peptides/{wildcards.peptides}.pep.{wildcards.clustered}.tier_{tier}.catalog.tsv")
+    else:
+        deps["gfa"].append(f"analyses/pangene/{wildcards.graph}.{wildcards.peptides}.{wildcards.clustered}.gfa")
+        deps["tsv"].append(f"analyses/pangene/{wildcards.graph}.{wildcards.peptides}.{wildcards.clustered}.tsv")
+        deps["call"].append(f"analyses/pangene/{wildcards.graph}.{wildcards.peptides}.{wildcards.clustered}.call")
+        deps["summary"].append(f"analyses/pangene/lineage_events/{wildcards.graph}.{wildcards.peptides}.{wildcards.clustered}/summary.json")
+
+    if is_panproteome(wildcards.peptides):
+        deps["panproteome_qc"].append(f"analyses/pangene/peptides/{wildcards.peptides}.merge_qc.tsv")
+    if wildcards.clustered != "unclustered":
+        deps["cluster_qc"].append(f"analyses/pangene/peptides/{wildcards.peptides}.pep.{wildcards.clustered}.qc.json")
+        deps["cluster_splits"].append(f"analyses/pangene/peptides/{wildcards.peptides}.pep.{wildcards.clustered}.symbol_splits.tsv")
+        deps["cluster_catalog"].append(f"analyses/pangene/peptides/{wildcards.peptides}.pep.{wildcards.clustered}.catalog.tsv")
+    return deps
+
+
 def get_panproteome_sources(peptides_name):
     sources = config["panproteomes"][peptides_name]["sources"]
     return sorted(sources.items(), key=lambda kv: (int(kv[1].get("priority", 10)), kv[0]))
@@ -392,7 +455,7 @@ pigz -p {threads} -c > {output.paf}
 
 
 # note: uses custom ASLeonard/pangene fork with panSN naming scheme support
-rule pangene:
+rule pangene_gfa:
     input:
         paf=lambda wildcards: expand(
             rules.miniprot_align.output["paf"],
@@ -415,7 +478,7 @@ pangene -N {input.paf} > {output.gfa}
 
 rule pangene_matrix:
     input:
-        gfa=rules.pangene.output["gfa"],
+        gfa=rules.pangene_gfa.output["gfa"],
         clusters=lambda wildcards: (
             f"analyses/pangene/peptides/{wildcards.peptides}.pep.{wildcards.clustered}.clstr"
             if wildcards.clustered != "unclustered"
@@ -436,7 +499,7 @@ pangene.js gfa2matrix -c {params.collapse_paralogs} {input.gfa} > {output.tsv}
 
 rule pangene_call:
     input:
-        gfa=rules.pangene.output["gfa"],
+        gfa=rules.pangene_gfa.output["gfa"],
     output:
         "analyses/pangene/{graph}.{peptides}.{clustered}.call",
     localrule: True
@@ -448,7 +511,7 @@ pangene.js call -p -s {input.gfa} > {output}
 
 rule pangene_lineage_analysis:
     input:
-        gfa=rules.pangene.output["gfa"],
+        gfa=rules.pangene_gfa.output["gfa"],
         metadata=lambda wildcards: pangene_cfg("metadata", config["metadata"]),
         catalog=lambda wildcards: (
             f"analyses/pangene/peptides/{wildcards.peptides}.pep.{wildcards.clustered}.catalog.tsv"
@@ -582,3 +645,78 @@ python3 {workflow.basedir}/scripts/pangene_analyze_gfa.py \
   {params.map_flag} \
   --outdir {params.outdir}
         """
+
+
+rule pangene_bundle:
+    input:
+        unpack(get_pangene_bundle_inputs),
+    output:
+        manifest="analyses/pangene/results/{graph}.{peptides}.{clustered}/bundle_manifest.json",
+        tarball="analyses/pangene/results/{graph}.{peptides}.{clustered}.tar.gz",
+    params:
+        tiers=lambda wildcards: get_pangene_target_tiers(wildcards.clustered),
+        max_intron=lambda wildcards: str(pangene_cfg("miniprot_max_intron", "600k")),
+        outs=lambda wildcards: get_miniprot_outs_token(wildcards.graph),
+    localrule: True
+    run:
+        import json
+        import shutil
+        import tarfile
+
+        bundle_dir = Path(output.manifest).parent
+        for sub in ("panproteome", "tiers", "lineage_events"):
+            target_sub = bundle_dir / sub
+            if target_sub.exists():
+                shutil.rmtree(target_sub)
+
+        pp_dir = bundle_dir / "panproteome"
+        pp_dir.mkdir(parents=True, exist_ok=True)
+        for src_path in list(input.panproteome_qc) + list(input.cluster_qc) + list(input.cluster_splits) + list(input.cluster_catalog):
+            shutil.copy2(src_path, pp_dir / Path(src_path).name)
+
+        tiers_list = list(params.tiers)
+        tier_summaries = {}
+        if tiers_list:
+            for idx, tier in enumerate(tiers_list):
+                tdir = bundle_dir / "tiers" / tier
+                tdir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(input.gfa[idx], tdir / Path(input.gfa[idx]).name)
+                shutil.copy2(input.tsv[idx], tdir / Path(input.tsv[idx]).name)
+                shutil.copy2(input.call[idx], tdir / Path(input.call[idx]).name)
+                shutil.copy2(input.tier_catalog[idx], tdir / Path(input.tier_catalog[idx]).name)
+                le_src = Path(input.summary[idx]).parent
+                le_dst = tdir / "lineage_events"
+                shutil.copytree(le_src, le_dst, dirs_exist_ok=True)
+                tier_summaries[tier] = json.loads(Path(input.summary[idx]).read_text(encoding="utf-8"))
+        else:
+            bundle_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(input.gfa[0], bundle_dir / Path(input.gfa[0]).name)
+            shutil.copy2(input.tsv[0], bundle_dir / Path(input.tsv[0]).name)
+            shutil.copy2(input.call[0], bundle_dir / Path(input.call[0]).name)
+            le_src = Path(input.summary[0]).parent
+            shutil.copytree(le_src, bundle_dir / "lineage_events", dirs_exist_ok=True)
+            tier_summaries["untiered"] = json.loads(Path(input.summary[0]).read_text(encoding="utf-8"))
+
+        manifest_data = {
+            "graph": wildcards.graph,
+            "peptides": wildcards.peptides,
+            "clustered": wildcards.clustered,
+            "tiers": tiers_list,
+            "miniprot_max_intron": params.max_intron,
+            "miniprot_outs_token": params.outs,
+            "summaries": {
+                k: {
+                    "n_segments": v.get("n_segments"),
+                    "n_gfa_samples": v.get("n_gfa_samples"),
+                    "n_annotated_samples": v.get("n_annotated_samples"),
+                    "unannotated_samples": v.get("unannotated_samples"),
+                    "counts": v.get("counts"),
+                }
+                for k, v in tier_summaries.items()
+            },
+        }
+        Path(output.manifest).write_text(json.dumps(manifest_data, indent=2) + "\n", encoding="utf-8")
+
+        with tarfile.open(output.tarball, "w:gz") as tf:
+            tf.add(bundle_dir, arcname=bundle_dir.name)
+        

@@ -111,3 +111,8 @@ rule qc:
     input:
         "analyses/QC_summary.All.csv",
         "analyses/QC/BPC_metadata_with_QC.All.tsv",
+
+
+rule pangene:
+    input:
+        pangene_target_outputs(),

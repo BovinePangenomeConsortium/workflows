@@ -704,8 +704,15 @@ class TestPangenePipeline(unittest.TestCase):
         self.assertIn("pangene_lineage_analysis", smk)
         self.assertIn("pangene_tiered", smk)
         self.assertIn("pangene_lineage_analysis_tiered", smk)
+        self.assertIn("rule pangene_gfa:", smk)
+        self.assertIn("rule pangene_bundle:", smk)
         self.assertIn("-G {params.max_intron}", smk)
         self.assertNotIn(" -I ", smk)
+
+        with open(os.path.join(REPO_ROOT, "Snakefile"), "r", encoding="utf-8") as fh:
+            sf = fh.read()
+        self.assertIn("rule pangene:", sf)
+        self.assertIn("pangene_target_outputs()", sf)
 
     def test_self_sample_config_honours_assemblies_dir(self):
         with open(os.path.join(REPO_ROOT, "snakepit", "pangene.smk"), "r", encoding="utf-8") as fh:
@@ -723,6 +730,9 @@ class TestPangenePipeline(unittest.TestCase):
             self.assertIn('miniprot_max_intron: "600k"', cfg_text, msg=cfg_name)
             self.assertIn('pca: ""', cfg_text, msg=cfg_name)
             self.assertIn('grouping_map: ""', cfg_text, msg=cfg_name)
+            self.assertIn('target_graph: "Bovinae"', cfg_text, msg=cfg_name)
+            self.assertIn('target_peptides: "Bovinae_PanProteome"', cfg_text, msg=cfg_name)
+            self.assertIn('target_tiers: ["core", "curated", "inclusive"]', cfg_text, msg=cfg_name)
 
     def test_filter_organelle_mt_locus_tags_keeps_nuclear_mito(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -770,18 +780,18 @@ class TestPangenePipeline(unittest.TestCase):
             self.assertIn("OPA1:XP_001", kept_tokens)
             self.assertFalse(any("KEG14_p" in t or "H0I40_mgp" in t for t in kept_tokens))
 
-    def test_n1_auto_dedup_bubalus_lf_and_stratification(self):
+    def test_haplotype_level_bubalus_lf_and_stratification(self):
         with tempfile.TemporaryDirectory() as tmp:
             gfa_path = os.path.join(tmp, "strat.gfa")
             meta_csv = os.path.join(tmp, "meta.csv")
             outdir = os.path.join(tmp, "out")
 
-            # 8 samples across 7 unique animals (TAUDP_1 & TAUDP_2 share animal_id TAUDP, no Bovinae_n1 in Graphs)
-            # BUB1 has 0 lf>0; BUB2 has 2/12 lf>0 = 0.1667 (>= 0.12 -> excluded from is_clean_lf)
+            # 8 haplotypes across 7 animals (F1 cross F1X_1 Taurine & F1X_2 Indicine share animal_id F1X)
+            # Both F1 haplotypes must be kept in haplotype-level analysis; BUB2 has 2/12 lf>0 = 0.1667 (>= 0.12 -> excluded)
             samples = [
                 ("REF", "0", "F", "Bos taurus", "Taurine", "Hereford", "All;Bovinae", "Y"),
-                ("TAUDP", "1", "M", "Bos taurus", "Taurine", "Angus", "All;Bovinae", ""),
-                ("TAUDP", "2", "M", "Bos taurus", "Taurine", "Angus", "All;Bovinae", ""),
+                ("F1X", "1", "M", "Bos taurus", "Taurine", "Angus", "All;Bovinae", ""),
+                ("F1X", "2", "M", "Bos taurus", "Indicine", "Nellore", "All;Bovinae", ""),
                 ("TAU2", "0", "F", "Bos taurus", "Taurine", "Jersey", "All;Bovinae", ""),
                 ("BUB1", "0", "F", "Bubalus bubalis", "River", "Nili Ravi", "All;Bovinae", ""),
                 ("BUB2", "0", "F", "Bubalus bubalis", "River", "Murrah", "All;Bovinae", ""),
@@ -824,14 +834,19 @@ class TestPangenePipeline(unittest.TestCase):
 
             res = pangene_analyze_gfa.analyze_gfa(gfa_path, meta_csv, outdir, ref_sample="REF_0")
             self.assertEqual(res["n_annotated_samples"], 8)
-            self.assertEqual(res["n_n1_animals"], 7)
+            self.assertNotIn("n_n1_animals", res)
+            self.assertEqual(res["lineage_counts"]["Taurine_European"], 3)
+            self.assertEqual(res["lineage_counts"]["Indicine_SA_Am"], 3)
             self.assertEqual(res["counts"]["lineage_inversions_multigene"], 1)
             self.assertEqual(res["counts"]["ectopic_lineage_specific"], 1)
             self.assertEqual(res["counts"]["ectopic_ref_placement_anomalies"], 1)
 
             with open(os.path.join(outdir, "lineage_sample_table.tsv"), encoding="utf-8") as fh:
-                st = {r["sample_id"]: r for r in csv.DictReader(fh, delimiter="\t")}
-            self.assertEqual(int(st["TAUDP_1"]["in_Bovinae_n1"]) + int(st["TAUDP_2"]["in_Bovinae_n1"]), 1)
+                reader = csv.DictReader(fh, delimiter="\t")
+                self.assertNotIn("in_Bovinae_n1", reader.fieldnames or [])
+                st = {r["sample_id"]: r for r in reader}
+            self.assertEqual(st["F1X_1"]["lineage"], "Taurine_European")
+            self.assertEqual(st["F1X_2"]["lineage"], "Indicine_SA_Am")
             self.assertEqual(st["BUB1_0"]["is_clean_lf"], "1")
             self.assertEqual(st["BUB2_0"]["is_clean_lf"], "0")
 
@@ -843,6 +858,7 @@ class TestPangenePipeline(unittest.TestCase):
                 ects = list(csv.DictReader(fh, delimiter="\t"))
             self.assertEqual(ects[0]["gene"], "LINEC")
             self.assertEqual(ects[0]["event_class"], "lineage_specific_ectopic")
+            self.assertEqual(ects[0]["n_haplotypes"], "3")
             by_g = {r["gene"]: r for r in ects}
             self.assertEqual(by_g["MISREF"]["event_class"], "ref_placement_anomaly")
 

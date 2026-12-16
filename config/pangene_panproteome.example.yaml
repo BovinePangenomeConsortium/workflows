@@ -161,6 +161,12 @@ pangene:
     Bovinae: 0.95
     Bovinae_n1: 0.95
 
+  # Default target settings for `snakemake ... pangene`
+  target_graph: "Bovinae"
+  target_peptides: "Bovinae_PanProteome"
+  target_clustered: "clustered"
+  target_tiers: ["core", "curated", "inclusive"]
+
   # Downstream lineage & structural analysis options (set pca/grouping_map paths if present)
   ref_sample: "85D7A68E_0"
   pca: ""  # e.g. "analyses/PCA/Bovinae.all.eigenvec"
