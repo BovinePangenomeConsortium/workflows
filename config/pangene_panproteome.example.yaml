@@ -169,5 +169,11 @@ pangene:
 
   # Downstream lineage & structural analysis options (set pca/grouping_map paths if present)
   ref_sample: "85D7A68E_0"
-  pca: ""  # e.g. "analyses/PCA/Bovinae.all.eigenvec"
+  pca: ""  # e.g. "analyses/QC/PCA/Bovinae.biSNPs.eigenvec" (or "auto")
   grouping_map: ""  # e.g. "analyses/BPC_grouping_mappings.csv"
+
+satellites:
+  graphs: ["Bovinae"]
+  use_qc_summary: "auto"
+  use_snp_pca: "auto"
+  privacy_mode: true

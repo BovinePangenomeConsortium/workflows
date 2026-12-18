@@ -58,6 +58,15 @@ def safe_int(val: object, default: int = 0) -> int:
     return default if math.isnan(f) else int(round(f))
 
 
+def _first_nonempty(row: dict[str, str], *keys: str) -> str:
+    for k in keys:
+        if k in row and row[k] is not None:
+            v = str(row[k]).strip()
+            if v:
+                return v
+    return ""
+
+
 def read_delimited(path: Path) -> list[dict[str, str]]:
     with open_text(path, newline="") as fin:
         first_line = next((line for line in fin if line.strip()), "")
@@ -65,17 +74,23 @@ def read_delimited(path: Path) -> list[dict[str, str]]:
             return []
         first_line = first_line.lstrip("\ufeff")
         delim = "\t" if "\t" in first_line else ","
-        return list(csv.DictReader(chain((first_line,), fin), delimiter=delim))
+        return [
+            {
+                k.strip().lstrip("\ufeff"): (v.strip() if isinstance(v, str) else v)
+                for k, v in r.items()
+                if k is not None
+            }
+            for r in csv.DictReader(chain((first_line,), fin), delimiter=delim)
+        ]
 
 
 def resolve_sample_id(row: dict[str, str]) -> str | None:
-    aid = (row.get("Animal ID") or "").strip()
-    hap = (row.get("Haplotype") or "").strip()
+    aid = _first_nonempty(row, "Animal ID", "animal_id")
+    hap = _first_nonempty(row, "Haplotype", "haplotype")
     if aid and hap:
         return f"{aid}_{hap}"
-    for col in ("sample", "Sample", "Filename", "filename", "IID", "#IID"):
-        if v := (row.get(col) or "").strip():
-            return v
+    if v := _first_nonempty(row, "sample", "Sample", "Filename", "filename", "IID", "#IID"):
+        return v
     return None
 
 
@@ -102,7 +117,7 @@ def load_sample_meta(
         for col in ("Filename", "filename", "sample", "Sample", "IID", "#IID"):
             if a := (row.get(col) or "").strip():
                 alias[a] = sid
-        sp_map[sid] = (row.get("Species") or "unknown").strip()
+        sp_map[sid] = _first_nonempty(row, "Species", "species") or "unknown"
 
     qc_vals: dict[str, tuple[float, float]] = {}
     if qc_path and qc_path.exists():

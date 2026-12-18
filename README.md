@@ -61,6 +61,31 @@ Assembly ingestion is driven by the manifest configured in `config.yaml` (e.g., 
 
 4. **Graph subsets** are defined declaratively in `config.yaml` under `graphs:` (filtering by `exclude_qc_fail`, `species`, `subspecies`, `breed`, `sex`, `tags`, `one_per_animal`, and `include`/`exclude` overrides).
 
+### Running workflows
+
+Every workflow exposes a clean top-level Snakemake target (see `config/bpc_workflows.example.yaml` for a full template):
+
+- `ingest`: Stage and PanSN-format all manifest assemblies plus `analyses/ingest/ingest_summary.tsv`.
+- `qc`: Compute per-assembly QC and write `analyses/QC_summary.<graph>.csv` + `analyses/QC/BPC_metadata_with_QC.<graph>.tsv`.
+- `pca`: Merge reference-called SNPs and compute PLINK2 PCA (`analyses/QC/PCA/<graph>.<variants>.eigenvec`).
+- `satellites` (alias `satellite`): Run KMC/SRF discovery, unified catalog clustering/realignment, BTSAT1 genotyping, array verification, chrom-end/telomere scans, and build `analyses/satellites/results/<graph>/`.
+- `pangene`: Prepare/cluster the pan-proteome, run minisplice + single-pass miniprot alignment, build tiered pangene GFAs/matrices/calls + lineage CNV/PAV analysis, and package `analyses/pangene/results/<graph>.<peptides>.<clustered>.tar.gz`.
+- `minigraph`: Construct minigraph GFA and call paths (`analyses/minigraph/<graph>/L<L>/mg.gfa`).
+- `cactus`: Build Minigraph-Cactus graph (`analyses/cactus/<graph>/graph.gbz`).
+- `all` (default): Run all of the above targets.
+
+Targets can be combined directly in one command and overridden via `--config`:
+
+```bash
+# Run the full satellite and pangene workflows together
+snakemake -s Snakefile --configfile config/bpc_workflows.example.yaml satellites pangene
+
+# Override target graph or pangene tiers on the command line
+snakemake -s Snakefile --configfile config/bpc_workflows.example.yaml \
+  --config target_graph=BosTaurus_n1 pangene_target_tiers=core,curated \
+  satellites pangene
+```
+
 ### Details
 
 More details on the motivations and details of the pipeline can be found in the [BPC/docs](https://github.com/BovinePangenomeConsortium/docs) repository.

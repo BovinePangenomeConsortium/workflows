@@ -85,17 +85,63 @@ include: "snakepit/alignment.smk"
 # include: 'snakepit/pangenome_alignment.smk'
 
 
-rule all:
-    input:
-        "analyses/QC_summary.All.csv",
-        "analyses/QC/BPC_metadata_with_QC.All.tsv",
-        "analyses/QC/PCA/Bovinae.biSNPs.eigenvec",
-        "analyses/satellites/results/Bovinae/report/Bovinae.interpretation_report.md",
-        "analyses/pangene/Bovinae.ARS_UCD2.0_Ensembl.clustered.tsv",
-        "analyses/pangene/Bovinae.ARS_UCD2.0_Ensembl.clustered.call",
-        "analyses/pangene/lineage_events/Bovinae.ARS_UCD2.0_Ensembl.clustered/summary.json",
-        "analyses/minigraph/Bovina/L50/mg.gfa",
-        "cactus/BosTaurus_n1/graph.gbz",
+def _parse_graph_list(val):
+    if not val:
+        return []
+    if isinstance(val, str):
+        return [g.strip() for g in val.split(",") if g.strip()]
+    return [str(g).strip() for g in val if str(g).strip()]
+
+
+def _resolve_workflow_graphs(section, default_candidates, allow_global_target=True):
+    sec_cfg = config.get(section)
+    sec_dict = sec_cfg if isinstance(sec_cfg, dict) else {}
+    raw = (
+        config.get(f"{section}_graphs")
+        or config.get(f"{section}_target_graph")
+        or sec_dict.get("graphs")
+        or sec_dict.get("target_graph")
+        or (config.get("target_graph") if allow_global_target else None)
+    )
+    graphs = _parse_graph_list(raw)
+    if graphs:
+        return graphs
+    for cand in default_candidates:
+        if cand in graph_choices:
+            return [cand]
+    if graph_choices:
+        return [graph_choices[0]]
+    return [default_candidates[0]]
+
+
+def qc_target_outputs():
+    graphs = _resolve_workflow_graphs("qc", ("All", "Bovinae"), allow_global_target=False)
+    outputs = []
+    for g in graphs:
+        outputs.append(f"analyses/QC_summary.{g}.csv")
+        outputs.append(f"analyses/QC/BPC_metadata_with_QC.{g}.tsv")
+    return outputs
+
+
+def pca_target_outputs():
+    graphs = _resolve_workflow_graphs("pca", ("Bovinae", "All"))
+    pca_cfg = config.get("pca")
+    pca_dict = pca_cfg if isinstance(pca_cfg, dict) else {}
+    variants = config.get("pca_variants") or pca_dict.get("variants") or "biSNPs"
+    return [f"analyses/QC/PCA/{g}.{variants}.eigenvec" for g in graphs]
+
+
+def minigraph_target_outputs():
+    graphs = _resolve_workflow_graphs("minigraph", ("Bovina", "Bovinae", "All"))
+    mg_cfg = config.get("minigraph")
+    mg_dict = mg_cfg if isinstance(mg_cfg, dict) else {}
+    L = config.get("minigraph_L") or mg_dict.get("L") or 50
+    return [f"analyses/minigraph/{g}/L{L}/mg.gfa" for g in graphs]
+
+
+def cactus_target_outputs():
+    graphs = _resolve_workflow_graphs("cactus", ("BosTaurus_n1", "Bovinae", "All"))
+    return [f"analyses/cactus/{g}/graph.gbz" for g in graphs]
 
 
 rule ingest:
@@ -105,14 +151,59 @@ rule ingest:
             sample=[r.sample for r in manifest_list],
         ),
         "analyses/ingest/ingest_summary.tsv",
+    localrule: True
 
 
 rule qc:
     input:
-        "analyses/QC_summary.All.csv",
-        "analyses/QC/BPC_metadata_with_QC.All.tsv",
+        qc_target_outputs(),
+    localrule: True
+
+
+rule pca:
+    input:
+        pca_target_outputs(),
+    localrule: True
+
+
+rule satellites:
+    input:
+        satellite_target_outputs(),
+    localrule: True
+
+
+rule satellite:
+    input:
+        rules.satellites.input,
+    localrule: True
 
 
 rule pangene:
     input:
         pangene_target_outputs(),
+    localrule: True
+
+
+rule minigraph:
+    input:
+        minigraph_target_outputs(),
+    localrule: True
+
+
+rule cactus:
+    input:
+        cactus_target_outputs(),
+    localrule: True
+
+
+rule all:
+    default_target: True
+    input:
+        rules.ingest.input,
+        rules.qc.input,
+        rules.pca.input,
+        rules.satellites.input,
+        rules.pangene.input,
+        rules.minigraph.input,
+        rules.cactus.input,
+    localrule: True

@@ -54,3 +54,9 @@ pangene:
     Bovinae: 0.95
     Bovinae_n1: 0.95
   ref_sample: "85D7A68E_0"
+
+satellites:
+  graphs: ["Bovinae"]
+  use_qc_summary: "auto"
+  use_snp_pca: "auto"
+  privacy_mode: true

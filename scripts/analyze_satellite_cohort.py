@@ -128,6 +128,15 @@ def safe_int(val: object, default: int = 0) -> int:
     return default if math.isnan(f) else int(round(f))
 
 
+def _first_nonempty(row: dict[str, str], *keys: str) -> str:
+    for k in keys:
+        if k in row and row[k] is not None:
+            v = str(row[k]).strip()
+            if v:
+                return v
+    return ""
+
+
 def read_delimited(path: Path) -> list[dict[str, str]]:
     with open_text(path, newline="") as fin:
         first_line = next((line for line in fin if line.strip()), "")
@@ -135,18 +144,23 @@ def read_delimited(path: Path) -> list[dict[str, str]]:
             return []
         first_line = first_line.lstrip("\ufeff")
         delim = "\t" if "\t" in first_line else ","
-        return list(csv.DictReader(chain((first_line,), fin), delimiter=delim))
+        return [
+            {
+                k.strip().lstrip("\ufeff"): (v.strip() if isinstance(v, str) else v)
+                for k, v in r.items()
+                if k is not None
+            }
+            for r in csv.DictReader(chain((first_line,), fin), delimiter=delim)
+        ]
 
 
 def resolve_sample_id(row: dict[str, str]) -> str | None:
-    aid = (row.get("Animal ID") or "").strip()
-    hap = (row.get("Haplotype") or "").strip()
+    aid = _first_nonempty(row, "Animal ID", "animal_id")
+    hap = _first_nonempty(row, "Haplotype", "haplotype")
     if aid and hap:
         return f"{aid}_{hap}"
-    for col in ("sample", "Sample", "Filename", "filename", "IID", "#IID"):
-        v = (row.get(col) or "").strip()
-        if v:
-            return v
+    if v := _first_nonempty(row, "sample", "Sample", "Filename", "filename", "IID", "#IID"):
+        return v
     return None
 
 
@@ -396,13 +410,13 @@ def load_metadata_and_qc(
                 if alias := (row.get(col) or "").strip():
                     alias_to_sid[alias] = sid
             rec = ensure_sample(sid)
-            if sex_val := (row.get("Sex") or "").strip():
+            if sex_val := _first_nonempty(row, "Sex", "sex", "inferred_sex"):
                 rec.sex = sex_val
-            if sp_val := (row.get("Species") or "").strip():
+            if sp_val := _first_nonempty(row, "Species", "species"):
                 rec.species = sp_val
             _populate_qc_fields(rec, row, overwrite=True)
             # Strictly never retain Breed or raw Animal ID when privacy_mode is True
-            if not privacy_mode and (sub_val := (row.get("Subspecies") or "").strip()):
+            if not privacy_mode and (sub_val := _first_nonempty(row, "Subspecies", "subspecies")):
                 rec.subspecies = sub_val
 
     if qc_path:

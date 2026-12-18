@@ -546,8 +546,34 @@ awk 'FNR>1||NR==1' {input.tsv} > {output.tsv}
         """
 
 
+def satellites_cfg(key, default=None):
+    for prefix in ("satellites_", "satellite_"):
+        k = f"{prefix}{key}"
+        if k in config:
+            return config[k]
+    sat_sec = config.get("satellites")
+    if isinstance(sat_sec, dict) and key in sat_sec:
+        return sat_sec[key]
+    return default
+
+
+def _sat_bool(val, default=True):
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in ("true", "yes", "1", "t", "y", "on"):
+        return True
+    if s in ("false", "no", "0", "f", "n", "off", ""):
+        return False
+    return default
+
+
 def _sat_mode(key, default="auto"):
-    val = config.get(key, default)
+    val = satellites_cfg(key, default)
     if isinstance(val, bool):
         return "true" if val else "false"
     if val is None:
@@ -561,10 +587,10 @@ def _sat_mode(key, default="auto"):
 
 
 def _sat_qc_path(graph):
-    custom = config.get("satellite_qc_summary")
+    custom = satellites_cfg("qc_summary")
     if custom:
         return str(custom)
-    mode = _sat_mode("satellite_use_qc_summary", "auto")
+    mode = _sat_mode("use_qc_summary", "auto")
     if mode == "false":
         return None
     if mode == "true":
@@ -583,10 +609,10 @@ def _sat_qc_path(graph):
 
 
 def _sat_eigenvec_path(graph):
-    custom = config.get("satellite_eigenvec")
+    custom = satellites_cfg("eigenvec")
     if custom:
         return str(custom)
-    mode = _sat_mode("satellite_use_snp_pca", "auto")
+    mode = _sat_mode("use_snp_pca", "auto")
     if mode == "false":
         return None
     if mode == "true":
@@ -688,7 +714,7 @@ def _satellite_results_inputs(wildcards):
         "its": f"analyses/satellites/{g}.interstitial_telomeres.tsv",
         "polarity": f"analyses/satellites/{g}.satellite_polarity.tsv",
         "multi_alleles": f"analyses/satellites/{g}.multi_sat_alleles.tsv",
-        "metadata": config["metadata"],
+        "metadata": satellites_cfg("metadata", config["metadata"]),
     }
     if qc_path := _sat_qc_path(g):
         inputs["qc_summary"] = qc_path
@@ -711,6 +737,11 @@ rule satellite_results:
         ),
         pca_flag=lambda wc: (
             f"--eigenvec {p}" if (p := _sat_eigenvec_path(wc.graph)) else ""
+        ),
+        privacy_flag=lambda wc: (
+            "--privacy-mode"
+            if _sat_bool(satellites_cfg("privacy_mode", True), True)
+            else "--no-privacy-mode"
         ),
     localrule: True
     shell:
@@ -737,31 +768,31 @@ python3 {params.script} \
   --multi-alleles {input.multi_alleles} \
   {params.qc_flag} \
   {params.pca_flag} \
-  --privacy-mode
+  {params.privacy_flag}
         """
 
 
-def _default_satellite_graphs():
-    configured = config.get("satellite_graphs")
+def resolve_satellite_graphs():
+    configured = (
+        satellites_cfg("graphs")
+        or satellites_cfg("target_graph")
+        or config.get("target_graph")
+    )
     if configured:
         if isinstance(configured, str):
-            return [g.strip() for g in configured.split(",") if g.strip()]
-        return list(configured)
+            graphs = [g.strip() for g in configured.split(",") if g.strip()]
+        else:
+            graphs = [str(g).strip() for g in configured if str(g).strip()]
+        if graphs:
+            return graphs
     if "Bovinae" in graph_choices:
         return ["Bovinae"]
     return list(graph_choices) or ["Bovinae"]
 
 
-rule satellite:
-    input:
-        expand(
-            rules.satellite_results.output["readme"],
-            graph=_default_satellite_graphs(),
-        ),
-    localrule: True
-
-
-rule satellites:
-    input:
-        rules.satellite.input,
-    localrule: True
+def satellite_target_outputs():
+    graphs = resolve_satellite_graphs()
+    return (
+        expand(rules.satellite_results.output["readme"], graph=graphs)
+        + expand(rules.satellite_results.output["report"], graph=graphs)
+    )

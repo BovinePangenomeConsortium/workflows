@@ -13,12 +13,17 @@ def _as_bool(val, default=False):
     return default
 
 
+_WORKFLOW_SECTION_KEYS = frozenset({"graphs", "qc", "pca", "satellites", "minigraph", "cactus"})
+
+
 def pangene_cfg(key, default=None):
     prefixed = f"pangene_{key}"
     if prefixed in config:
         return config[prefixed]
     if key != "metadata" and key in config:
-        return config[key]
+        val = config[key]
+        if not (key in _WORKFLOW_SECTION_KEYS and isinstance(val, dict)):
+            return val
     return config.get("pangene", {}).get(key, default)
 
 
@@ -81,20 +86,60 @@ def get_pangene_target_tiers(clustered_wc=None):
     return [str(t).strip() for t in raw if str(t).strip()]
 
 
+def _parse_pangene_graphs(raw):
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        return [g.strip() for g in raw.split(",") if g.strip()]
+    return [str(g).strip() for g in raw if str(g).strip()]
+
+
+def _pangene_pca_path(graph):
+    val = pangene_cfg("pca")
+    if not val:
+        return []
+    s = str(val).strip()
+    if not s or s.lower() in ("false", "0", "no", "off", "none"):
+        return []
+    if s.lower() == "auto":
+        for cand in (
+            f"analyses/QC/PCA/{graph}.biSNPs.eigenvec",
+            f"analyses/QC/PCA/{graph}.all.eigenvec",
+        ):
+            if Path(cand).exists():
+                return cand
+        return []
+    return s
+
+
 def pangene_target_outputs():
-    graph = str(pangene_cfg("target_graph", "Bovinae"))
-    if graph not in graph_choices and graph_choices:
-        graph = graph_choices[0]
+    raw_graphs = (
+        pangene_cfg("target_graphs", None)
+        or config.get("pangene_graphs")
+        or config.get("pangene", {}).get("graphs")
+        or pangene_cfg("target_graph", None)
+    )
+    graphs = _parse_pangene_graphs(raw_graphs)
+    if not graphs:
+        default_g = "Bovinae"
+        if default_g not in graph_choices and graph_choices:
+            default_g = graph_choices[0]
+        graphs = [default_g]
     peptides = pangene_cfg("target_peptides", None)
     if not peptides:
         panprots = list(config.get("panproteomes", {}).keys())
         peps = list(config.get("peptides", {}).keys())
         peptides = (panprots[0] if panprots else (peps[0] if peps else "ARS_UCD2.0_Ensembl"))
     clustered = str(pangene_cfg("target_clustered", "clustered"))
-    return [
-        f"analyses/pangene/results/{graph}.{peptides}.{clustered}/bundle_manifest.json",
-        f"analyses/pangene/results/{graph}.{peptides}.{clustered}.tar.gz",
-    ]
+    outputs = []
+    for graph in graphs:
+        if graph not in graph_choices and graph_choices:
+            graph = graph_choices[0]
+        outputs.extend([
+            f"analyses/pangene/results/{graph}.{peptides}.{clustered}/bundle_manifest.json",
+            f"analyses/pangene/results/{graph}.{peptides}.{clustered}.tar.gz",
+        ])
+    return outputs
 
 
 def get_pangene_bundle_inputs(wildcards):
@@ -518,9 +563,7 @@ rule pangene_lineage_analysis:
             if wildcards.clustered != "unclustered"
             else []
         ),
-        pca=lambda wildcards: (
-            pangene_cfg("pca") if pangene_cfg("pca") else []
-        ),
+        pca=lambda wildcards: _pangene_pca_path(wildcards.graph),
         grouping_map=lambda wildcards: (
             pangene_cfg("grouping_map") if pangene_cfg("grouping_map") else []
         ),
@@ -617,9 +660,7 @@ rule pangene_lineage_analysis_tiered:
         gfa=rules.pangene_tiered.output["gfa"],
         metadata=lambda wildcards: pangene_cfg("metadata", config["metadata"]),
         catalog="analyses/pangene/peptides/{peptides}.pep.{clustered}.tier_{tier}.catalog.tsv",
-        pca=lambda wildcards: (
-            pangene_cfg("pca") if pangene_cfg("pca") else []
-        ),
+        pca=lambda wildcards: _pangene_pca_path(wildcards.graph),
         grouping_map=lambda wildcards: (
             pangene_cfg("grouping_map") if pangene_cfg("grouping_map") else []
         ),

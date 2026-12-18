@@ -40,9 +40,23 @@ _PRIVATE_META_COLS = {
     "owner",
     "farm",
     "herd",
-    "Notes",
     "notes",
+    "animal_id",
+    "external_id",
+    "source",
+    "chrom_map",
+    "exclude_reason",
+    "checksum",
 }
+
+
+def _first_nonempty(row: dict[str, str], *keys: str) -> str:
+    for k in keys:
+        if k in row and row[k] is not None:
+            v = str(row[k]).strip()
+            if v:
+                return v
+    return ""
 
 
 def rc(seq: str) -> str:
@@ -146,13 +160,27 @@ def sanitize_metadata(
     delim = detect_delimiter(src)
     with open_text(src) as fin:
         rdr = csv.DictReader(fin, delimiter=delim)
-        fields = rdr.fieldnames or []
-        rows = list(rdr)
+        fields = [f.strip().lstrip("\ufeff") for f in (rdr.fieldnames or []) if f is not None]
+        rows = [
+            {k.strip().lstrip("\ufeff"): (v.strip() if isinstance(v, str) else (v or "")) for k, v in r.items() if k is not None}
+            for r in rdr
+        ]
 
+    field_set = set(fields)
+    col_aliases: dict[str, tuple[str, ...]] = {
+        "Species": ("Species", "species"),
+        "Subspecies": ("Subspecies", "subspecies"),
+        "Sex": ("Sex", "sex", "inferred_sex"),
+        "Graphs": ("Graphs", "graphs"),
+        "Public download": ("Public download", "public_download"),
+        "QC Fail": ("QC Fail", "qc_fail"),
+        "Breed": ("Breed", "breed"),
+        "Filename": ("Filename", "filename"),
+    }
     keep_cols = ["sample", "Species", "Subspecies", "Sex", "Graphs", "Public download", "QC Fail"]
     if not privacy_mode:
         for col in ("Breed", "Filename"):
-            if col in fields and col not in keep_cols:
+            if any(alias in field_set for alias in col_aliases[col]) and col not in keep_cols:
                 keep_cols.append(col)
 
     sample_info: dict[str, dict[str, str]] = {}
@@ -160,15 +188,15 @@ def sanitize_metadata(
     valid_hex: set[str] = set()
     out_rows: list[dict[str, str]] = []
     for r in rows:
-        aid = (r.get("Animal ID") or "").strip()
-        hap = (r.get("Haplotype") or "").strip()
-        fn = (r.get("Filename") or "").strip()
-        sid = f"{aid}_{hap}" if (aid and hap) else (r.get("sample") or fn).strip()
+        aid = _first_nonempty(r, "Animal ID", "animal_id")
+        hap = _first_nonempty(r, "Haplotype", "haplotype")
+        fn = _first_nonempty(r, "Filename", "filename")
+        sid = f"{aid}_{hap}" if (aid and hap) else (_first_nonempty(r, "sample", "Sample") or fn)
         if not sid:
             continue
         out_r = {"sample": sid}
         for col in keep_cols[1:]:
-            out_r[col] = (r.get(col) or "").strip()
+            out_r[col] = _first_nonempty(r, *col_aliases[col])
         out_rows.append(out_r)
         sample_info[sid] = dict(out_r)
         valid_hex.add(sid)

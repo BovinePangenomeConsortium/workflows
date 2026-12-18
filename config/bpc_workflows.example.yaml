@@ -1,0 +1,182 @@
+# Unified configuration template for BPC workflows:
+#   snakemake -s Snakefile --configfile config/bpc_workflows.example.yaml satellites pangene
+#   snakemake -s Snakefile --configfile config/bpc_workflows.example.yaml ingest qc pca
+#   snakemake -s Snakefile --configfile config/bpc_workflows.example.yaml minigraph cactus
+
+metadata: "assemblies.tsv"
+
+raw_assemblies_dir: "data/raw_assemblies"
+staged_assemblies_dir: "data/staged_assemblies"
+assemblies_dir: "data/assemblies"
+
+reference_ID: "ARS_UCD2.0"
+default_format_mode: "intact"
+min_contig_len: 10000
+cut_gap_min_len: 10
+pansn_schema: "cactus"
+
+references:
+  ARS_UCD2.0: "data/ARS.fa"
+
+graphs:
+  All:
+    exclude_qc_fail: false
+  Bovinae:
+    exclude_qc_fail: true
+  Bovinae_n1:
+    exclude_qc_fail: true
+    one_per_animal: true
+  Bovina:
+    exclude_qc_fail: true
+    species: ["Bos taurus", "Bos grunniens", "Bos mutus", "Bos gaurus", "Bos frontalis", "Bos javanicus", "Bison bison", "Bison bonasus"]
+  BosTaurus:
+    exclude_qc_fail: true
+    species: ["Bos taurus"]
+  BosTaurus_n1:
+    exclude_qc_fail: true
+    species: ["Bos taurus"]
+    one_per_animal: true
+
+qc_thresholds:
+  min_genome_bp: 2300000000
+  max_genome_bp: 3300000000
+  min_ng50: 1000000
+  min_autosome_cov: 0.80
+  min_busco_complete: 90.0
+  x_cov_female_min: 0.70
+  y_cov_male_min: 0.15
+
+qc:
+  graphs: ["All"]
+
+pca:
+  graphs: ["Bovinae"]
+  variants: "biSNPs"
+
+satellites:
+  graphs: ["Bovinae"]
+  use_qc_summary: "auto"
+  use_snp_pca: "auto"
+  privacy_mode: true
+
+peptides:
+  ARS_UCD2.0_RefSeq:
+    source: "RefSeq"
+    canonical: false
+    proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/002/263/795/GCF_002263795.3_ARS-UCD2.0/GCF_002263795.3_ARS-UCD2.0_protein.faa.gz"
+    GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/002/263/795/GCF_002263795.3_ARS-UCD2.0/GCF_002263795.3_ARS-UCD2.0_genomic.gtf.gz"
+    chrom_alias: "https://hgdownload.soe.ucsc.edu/hubs/GCF/002/263/795/GCF_002263795.3/GCF_002263795.3.chromAlias.txt"
+    self_sample: "85D7A68E_0"
+
+  ARS_UCD2.0_Ensembl:
+    source: "Ensembl"
+    canonical: true
+    proteins: "https://ftp.ensembl.org/pub/release-115/fasta/bos_taurus/pep/Bos_taurus.ARS-UCD2.0.pep.all.fa.gz"
+    GTF: "https://ftp.ensembl.org/pub/release-115/gtf/bos_taurus/Bos_taurus.ARS-UCD2.0.115.gtf.gz"
+    self_sample: "85D7A68E_0"
+
+  Tharparkar_RefSeq:
+    source: "RefSeq"
+    canonical: false
+    proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/029/378/745/GCF_029378745.1_NIAB-ARS_B.indTharparkar_mat_pri_1.0/GCF_029378745.1_NIAB-ARS_B.indTharparkar_mat_pri_1.0_protein.faa.gz"
+    GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/029/378/745/GCF_029378745.1_NIAB-ARS_B.indTharparkar_mat_pri_1.0/GCF_029378745.1_NIAB-ARS_B.indTharparkar_mat_pri_1.0_genomic.gtf.gz"
+    self_sample: "7BB17341_2"
+
+  Bosgru_T2T_RefSeq:
+    source: "RefSeq"
+    canonical: false
+    proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/055/505/025/GCF_055505025.1_Bosgru_T2T1.0/GCF_055505025.1_Bosgru_T2T1.0_protein.faa.gz"
+    GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/055/505/025/GCF_055505025.1_Bosgru_T2T1.0/GCF_055505025.1_Bosgru_T2T1.0_genomic.gtf.gz"
+
+  Banteng_RefSeq:
+    source: "RefSeq"
+    canonical: false
+    proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/032/452/875/GCF_032452875.1_ARS-OSU_banteng_1.0/GCF_032452875.1_ARS-OSU_banteng_1.0_protein.faa.gz"
+    GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/032/452/875/GCF_032452875.1_ARS-OSU_banteng_1.0/GCF_032452875.1_ARS-OSU_banteng_1.0_genomic.gtf.gz"
+    self_sample: "B9916A3E_0"
+
+  RiverBuffalo_RefSeq:
+    source: "RefSeq"
+    canonical: false
+    proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/019/923/935/GCF_019923935.1_NDDB_SH_1/GCF_019923935.1_NDDB_SH_1_protein.faa.gz"
+    GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/019/923/935/GCF_019923935.1_NDDB_SH_1/GCF_019923935.1_NDDB_SH_1_genomic.gtf.gz"
+
+  SwampBuffalo_RefSeq:
+    source: "RefSeq"
+    canonical: false
+    proteins: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/029/407/905/GCF_029407905.1_PCC_UOA_SB_1v2/GCF_029407905.1_PCC_UOA_SB_1v2_protein.faa.gz"
+    GTF: "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/029/407/905/GCF_029407905.1_PCC_UOA_SB_1v2/GCF_029407905.1_PCC_UOA_SB_1v2_genomic.gtf.gz"
+
+panproteomes:
+  Bos_PanProteome:
+    sources:
+      ARS_UCD2.0_RefSeq:
+        priority: 1
+      ARS_UCD2.0_Ensembl:
+        priority: 2
+      Tharparkar_RefSeq:
+        priority: 3
+      Bosgru_T2T_RefSeq:
+        priority: 4
+      Banteng_RefSeq:
+        priority: 5
+
+  Bovinae_PanProteome:
+    sources:
+      ARS_UCD2.0_RefSeq:
+        priority: 1
+      ARS_UCD2.0_Ensembl:
+        priority: 2
+      Tharparkar_RefSeq:
+        priority: 3
+      Bosgru_T2T_RefSeq:
+        priority: 4
+      Banteng_RefSeq:
+        priority: 5
+      RiverBuffalo_RefSeq:
+        priority: 6
+      SwampBuffalo_RefSeq:
+        priority: 7
+
+pangene:
+  cdhit_identity: 0.90
+  cdhit_cov_short: 0.80
+  cdhit_cov_long: 0.80
+  cdhit_bandwidth: 200
+
+  isoform_mode: "match_anchor"
+  anchor_max_priority: 2
+  dedup_anchor_symbols: true
+  min_aa: 50
+  max_x_frac: 0.05
+
+  self_qc_filter: true
+  self_qc_max_fs: 0
+  self_qc_max_st: 0
+  self_qc_min_qcov: 0.70
+
+  miniprot_max_intron: "600k"
+  miniprot_outs_default: 0.97
+  miniprot_outs_by_graph:
+    BosTaurus: 0.97
+    BosTaurus_n1: 0.97
+    Bovina: 0.97
+    Bovina_n1: 0.97
+    Bovinae: 0.95
+    Bovinae_n1: 0.95
+
+  target_graph: "Bovinae"
+  target_peptides: "Bovinae_PanProteome"
+  target_clustered: "clustered"
+  target_tiers: ["core", "curated", "inclusive"]
+
+  ref_sample: "85D7A68E_0"
+  pca: "auto"  # resolves analyses/QC/PCA/{graph}.biSNPs.eigenvec if present
+  grouping_map: ""
+
+minigraph:
+  graphs: ["Bovina"]
+  L: 50
+
+cactus:
+  graphs: ["BosTaurus_n1"]

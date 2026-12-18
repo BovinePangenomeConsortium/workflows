@@ -7,7 +7,7 @@ rule mash_sketch:
         prefix=lambda wildcards, output: Path(output["sketch"]).with_suffix(""),
     threads: 2
     resources:
-        mem_per_cpu_mb=2500,
+        mem_mb_per_cpu=2500,
         runtime="1h",
     shell:
         """
@@ -24,7 +24,7 @@ rule mash_dist:
         mash="analyses/minigraph/{graph}.mash.txt",
     threads: 4
     resources:
-        mem_per_cpu_mb=2500,
+        mem_mb_per_cpu=2500,
         runtime="1h",
     shell:
         """
@@ -43,7 +43,7 @@ rule minigraph_construct:
         gfa="analyses/minigraph/{graph}/L{L}/mg.basic.gfa",
     threads: 1
     resources:
-        mem_mb_per_cpu_per_cpu=20000,
+        mem_mb_per_cpu=20000,
         runtime="24h",
     shell:
         """
@@ -59,11 +59,11 @@ rule minigraph_call:
         bed="analyses/minigraph/{graph}/L{L}/{sample}.bed",
     threads: 1
     resources:
-        mem_mb_per_cpu_per_cpu=10000,
+        mem_mb_per_cpu=10000,
         runtime="1h",
     shell:
         """
-minigraph -t {threads} -cxasm --call -j 0.05 -L {wildcards.L} {input.gfa} {input.fasta} > {output.bed}
+minigraph -t {threads} -cxasm --call -j 0.05 -L {wildcards.L} {input.gfa} {input.fasta[0]} > {output.bed}
         """
 
 
@@ -79,7 +79,7 @@ rule minigraph_path:
         gfa="analyses/minigraph/{graph}/L{L}/mg.gfa",
     threads: 1
     resources:
-        mem_mb_per_cpu_per_cpu=5000,
+        mem_mb_per_cpu=5000,
         runtime="1h",
     shell:
         """
