@@ -90,7 +90,7 @@ rule all:
         "analyses/QC_summary.All.csv",
         "analyses/QC/BPC_metadata_with_QC.All.tsv",
         "analyses/QC/PCA/Bovinae.biSNPs.eigenvec",
-        "analyses/satellites/Bovinae.csv",
+        "analyses/satellites/results/Bovinae/report/Bovinae.interpretation_report.md",
         "analyses/pangene/Bovinae.ARS_UCD2.0_Ensembl.clustered.tsv",
         "analyses/pangene/Bovinae.ARS_UCD2.0_Ensembl.clustered.call",
         "analyses/pangene/lineage_events/Bovinae.ARS_UCD2.0_Ensembl.clustered/summary.json",
