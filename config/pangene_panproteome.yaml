@@ -171,3 +171,5 @@ pangene:
   ref_sample: "85D7A68E_0"
   pca: ""  # e.g. "analyses/PCA/Bovinae.all.eigenvec"
   grouping_map: ""  # e.g. "analyses/BPC_grouping_mappings.csv"
+  sample_aliases:
+    7FE8E942_2: "B7C6E035_2"

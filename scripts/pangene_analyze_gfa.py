@@ -746,6 +746,62 @@ def canon_edge(u: str, du: str, v: str, dv: str) -> Tuple[str, str, str, str]:
     return e1 if e1 <= e2 else e2
 
 
+def _open_text_maybe_gz(path: str):
+    if path.endswith(".gz"):
+        return gzip.open(path, "rt", encoding="utf-8")
+    return open(path, "rt", encoding="utf-8")
+
+
+def load_ref_annotation_status(ref_gtf_path: str, ref_pep_path: str) -> Tuple[Dict[str, str], Set[str]]:
+    """Parse reference GTF gene biotypes and RefSeq protein headers for LQP flags."""
+    ref_biotypes: Dict[str, str] = {}
+    pid_to_gene: Dict[str, str] = {}
+    if ref_gtf_path and os.path.exists(ref_gtf_path):
+        re_gene = re.compile(r'(?:gene|gene_name)\s+"([^"]+)"')
+        re_bt = re.compile(r'(?:gene_biotype|biotype)\s+"([^"]+)"')
+        re_pid = re.compile(r'protein_id\s+"([^"]+)"')
+        with _open_text_maybe_gz(ref_gtf_path) as f:
+            for line in f:
+                if not line or line[0] == "#":
+                    continue
+                p = line.split("\t", 9)
+                if len(p) < 9:
+                    continue
+                ftype = p[2]
+                if ftype == "gene":
+                    mg = re_gene.search(p[8])
+                    mb = re_bt.search(p[8])
+                    if mg and mb:
+                        gname, bt = mg.group(1), mb.group(1)
+                        prev = ref_biotypes.get(gname)
+                        if prev is None or (prev != "protein_coding" and bt == "protein_coding"):
+                            ref_biotypes[gname] = bt
+                elif ftype == "CDS":
+                    mp = re_pid.search(p[8])
+                    if mp:
+                        mg = re_gene.search(p[8])
+                        if mg:
+                            pid_to_gene[mp.group(1)] = mg.group(1)
+
+    lqp_genes: Set[str] = set()
+    if ref_pep_path and os.path.exists(ref_pep_path):
+        with _open_text_maybe_gz(ref_pep_path) as f:
+            for line in f:
+                if not line.startswith(">"):
+                    continue
+                if "low quality protein" not in line.lower():
+                    continue
+                tok = line[1:].strip().split()[0]
+                if ":" in tok:
+                    g_prefix, pid = tok.split(":", 1)
+                    lqp_genes.add(g_prefix)
+                    if pid in pid_to_gene:
+                        lqp_genes.add(pid_to_gene[pid])
+                elif tok in pid_to_gene:
+                    lqp_genes.add(pid_to_gene[tok])
+    return ref_biotypes, lqp_genes
+
+
 def analyze_gfa(
     gfa_path: str,
     metadata_path: str,
@@ -754,8 +810,22 @@ def analyze_gfa(
     grouping_map_path: str = "",
     cluster_catalog_path: str = "",
     ref_sample: str = "85D7A68E_0",
+    sample_aliases: Optional[Dict[str, str]] = None,
+    ref_gtf_path: str = "",
+    ref_pep_path: str = "",
 ) -> dict:
     os.makedirs(outdir, exist_ok=True)
+
+    alias_map: Dict[str, str] = {}
+    if sample_aliases:
+        for old_id, new_id in sample_aliases.items():
+            ok = str(old_id).strip().replace("#", "_")
+            nk = str(new_id).strip().replace("#", "_")
+            if ok and nk:
+                alias_map[ok] = nk
+    applied_aliases: Dict[str, str] = {}
+    ref_biotypes, ref_lqp_genes = load_ref_annotation_status(ref_gtf_path, ref_pep_path)
+    has_ref_annot = bool((ref_gtf_path and os.path.exists(ref_gtf_path)) or (ref_pep_path and os.path.exists(ref_pep_path)))
 
     # 1. Load metadata, optional grouping map, optional PCA, optional cluster catalog
     meta = load_metadata_table(metadata_path)
@@ -835,7 +905,10 @@ def analyze_gfa(
                 )
             elif tag == "W":
                 p = line.rstrip("\n").split("\t")
-                sid = f"{p[1]}_{p[2]}"
+                raw_sid = f"{p[1]}_{p[2]}"
+                sid = alias_map.get(raw_sid, raw_sid)
+                if sid != raw_sid:
+                    applied_aliases[raw_sid] = sid
                 gfa_samples.add(sid)
                 walk_counts[sid] += 1
                 ctg = p[3]
@@ -1201,12 +1274,24 @@ def analyze_gfa(
                     f"{l}:{sum(1 for s in vsids if samples[s]['lineage']==l and cn[g][s]>0)}/{lin_stats[l][0]}"
                     for l in active_lins if sum(1 for s in vsids if samples[s]["lineage"] == l and cn[g][s] > 0) > 0
                 )
+                base_g = re.sub(r"_c\d+$", "", g)
+                ars_bt = ref_biotypes.get(g) or ref_biotypes.get(base_g) or ""
+                has_ars_src = any(s.startswith("ARS_UCD2.0") for s in sources_present.split(";") if s)
+                frac_pres = tot_pres / len(vsids)
+                if has_ars_src or ars_bt == "protein_coding":
+                    nonref_cls = "ref_assembly_dropout"
+                elif frac_pres >= 0.80:
+                    nonref_cls = "core_bovinae_unannotated_in_ars"
+                else:
+                    nonref_cls = "polymorphic_or_lineage_accessory"
                 nonref_rows.append({
-                    "gene": g, "gene_class": gclass, "LN": ln,
+                    "gene": g, "gene_class": gclass, "nonref_class": nonref_cls, "LN": ln,
                     "n_present": tot_pres,
+                    "frac_present": f"{frac_pres:.3f}",
                     "max_cn": max(cn[g][s] for s in vsids),
                     "top_lineage": max_lin, "top_lin_mean": f"{lin_stats[max_lin][1]:.3f}",
                     "allelic_split_partner": ";".join(sorted(allelic_partner_map.get(g, set()))),
+                    "ars_gtf_biotype": ars_bt,
                     "sources_present": sources_present,
                     "is_non_primary_only": non_prim_only,
                     "lineage_presence": lin_str,
@@ -1340,7 +1425,12 @@ def analyze_gfa(
 
     write_tsv(os.path.join(outdir, "top_cnv_expansions.tsv"), expansion_rows)
     write_tsv(os.path.join(outdir, "top_pav_deletions.tsv"), pav_rows)
-    write_tsv(os.path.join(outdir, "nonref_genes.tsv"), nonref_rows)
+    nonref_cols = [
+        "gene", "gene_class", "nonref_class", "LN", "n_present", "frac_present",
+        "max_cn", "top_lineage", "top_lin_mean", "allelic_split_partner",
+        "ars_gtf_biotype", "sources_present", "is_non_primary_only", "lineage_presence",
+    ]
+    write_tsv(os.path.join(outdir, "nonref_genes.tsv"), nonref_rows, columns=nonref_cols)
 
     # 6. Multi-gene contiguous CNV blocks
     blocks: List[dict] = []
@@ -1724,10 +1814,34 @@ def analyze_gfa(
                 ref_pos = gene_primary_ref.get(g, ("?", -1, "*"))
                 lin_str = " | ".join(f"{l}:{lin_lf[l][0]}/{lin_lf[l][1]}" for l in sorted(lin_lf))
                 score = (max_r - min_r) * min(15.0, -math.log10(max(p_fish, 1e-30))) * (1.2 if max_n >= 3 else 0.8)
+                cat_info = catalog.get(g, {})
+                srcs = cat_info.get("sources_present", "")
+                has_ars_src = any(s.startswith("ARS_UCD2.0") for s in srcs.split(";") if s)
+                n_exons_raw = str(cat_info.get("n_exons", "") or "")
+                n_exons_val = safe_int(n_exons_raw, 0)
+                desc_str = str(cat_info.get("description", "") or "")
+                base_g = re.sub(r"_c\d+$", "", g)
+                ars_bt = ref_biotypes.get(g) or ref_biotypes.get(base_g) or ""
+                is_lqp = (g in ref_lqp_genes) or (base_g in ref_lqp_genes)
+                ars_lqp_str = ("1" if is_lqp else "0") if has_ref_annot else ""
+                if ref_lf == 0:
+                    lf_pol = "derived_lineage_disruption"
+                elif ref_lf < 0:
+                    lf_pol = "ref_cn_ne1"
+                elif is_lqp or ars_bt.endswith("pseudogene"):
+                    lf_pol = "taurus_lqp_or_pseudogene"
+                elif has_ars_src or ars_bt == "protein_coding":
+                    lf_pol = "isoform_or_ref_self_qc_divergence"
+                elif n_exons_val >= 4 or "isoform x" in desc_str.lower():
+                    lf_pol = "unannotated_in_ars_multiexon_candidate"
+                else:
+                    lf_pol = "taurus_unannotated_pseudogene_candidate"
                 lf_rows.append({
                     "score": round(score, 2),
-                    "gene": g, "gene_class": gclass, "ref_chr": ref_pos[0], "ref_idx": ref_pos[1], "LN": seg_info[g][0],
-                    "ref_lf": ref_lf,
+                    "gene": g, "gene_class": gclass, "lf_polarity_class": lf_pol,
+                    "ref_chr": ref_pos[0], "ref_idx": ref_pos[1], "LN": seg_info[g][0],
+                    "ref_lf": ref_lf, "ars_gtf_biotype": ars_bt, "ars_refseq_lqp": ars_lqp_str,
+                    "n_exons": n_exons_raw, "sources_present": srcs,
                     "high_disrupt_lin": max_lin, "high_disrupt": f"{max_d}/{max_n} ({max_r:.2f})",
                     "low_disrupt_lin": min_lin, "low_disrupt": f"{min_d}/{min_n} ({min_r:.2f})",
                     "p_fisher": f"{p_fish:.2e}",
@@ -1735,7 +1849,13 @@ def analyze_gfa(
                 })
 
     lf_rows.sort(key=lambda r: r["score"], reverse=True)
-    write_tsv(os.path.join(outdir, "lineage_lf_disruptions.tsv"), lf_rows)
+    lf_cols = [
+        "score", "gene", "gene_class", "lf_polarity_class", "ref_chr", "ref_idx", "LN",
+        "ref_lf", "ars_gtf_biotype", "ars_refseq_lqp", "n_exons", "sources_present",
+        "high_disrupt_lin", "high_disrupt", "low_disrupt_lin", "low_disrupt",
+        "p_fisher", "lineage_lf_counts",
+    ]
+    write_tsv(os.path.join(outdir, "lineage_lf_disruptions.tsv"), lf_rows, columns=lf_cols)
 
     # 11. General Copy-Number Quantification, Taxonomic Decomposition, Module Clustering & CN-PCA
     active_lineages_ordered = [l for l in LINEAGE_ORDER if l in lineages] + [
@@ -1743,13 +1863,28 @@ def analyze_gfa(
     ]
     sample_tax = {s: map_taxonomic_levels(samples[s]["lineage"]) for s in all_sids}
 
+    # Precompute walk-aware per-sample positions and ectopic targets for CNV architecture classification
+    sid_g_locs: Dict[str, Dict[str, List[Tuple[int, str, int]]]] = {}
+    for sid in all_sids:
+        gmap: Dict[str, List[Tuple[int, str, int]]] = defaultdict(list)
+        for wi, (ctg, _, _, tokens, _) in enumerate(walks_by_sid[sid]):
+            for ti, (_, gname) in enumerate(tokens):
+                gmap[gname].append((wi, ctg, ti))
+        sid_g_locs[sid] = gmap
+
+    ectopic_targets_by_gene: Dict[str, Set[str]] = defaultdict(set)
+    for er in ectopic_rows:
+        if er["event_class"] != "ref_placement_anomaly" and er.get("ectopic_chr"):
+            ectopic_targets_by_gene[er["gene"]].add(str(er["ectopic_chr"]))
+
     cn_summary_rows: List[dict] = []
     multicopy_records: List[dict] = []
     regime_counts: Counter = Counter()
 
     cn_summary_cols = [
         "gene", "gene_class", "chrom_class", "ref_chr", "ref_idx", "ref_CN", "LN",
-        "n_valid", "cn_regime", "min_cn", "median_cn", "mean_cn", "max_cn", "sd_cn",
+        "n_valid", "cn_regime", "cnv_architecture", "multi_cn_haps", "tandem_hap_frac", "ectopic_chr_targets",
+        "min_cn", "median_cn", "mean_cn", "max_cn", "sd_cn",
         "mode_cn", "n_non_modal", "n_states", "frac_cn0", "frac_cn1", "frac_cn2",
         "frac_ge2", "frac_ge3", "cn_hist",
         "kw_p_lineage", "kw_fdr_lineage", "kw_eps2_lineage",
@@ -1857,6 +1992,39 @@ def analyze_gfa(
                 grp7_means_dict = {grp: sum(vs) / len(vs) for grp, vs in sorted(by_g7.items())}
             bt_means_dict = {grp: sum(by_bt[grp]) / len(by_bt[grp]) for grp in BT7_ORDER if by_bt[grp]}
 
+            n_multi_haps = 0
+            n_same_local = 0
+            n_same_dist = 0
+            n_inter_ctg = 0
+            for s in vsids:
+                locs = sid_g_locs[s].get(g)
+                if not locs or len(locs) < 2:
+                    continue
+                n_multi_haps += 1
+                ctgs = {loc[1] for loc in locs}
+                if len(ctgs) > 1:
+                    n_inter_ctg += 1
+                else:
+                    wis = {loc[0] for loc in locs}
+                    idxs = [loc[2] for loc in locs]
+                    if len(wis) == 1 and (max(idxs) - min(idxs) <= 15):
+                        n_same_local += 1
+                    else:
+                        n_same_dist += 1
+            if n_multi_haps == 0:
+                cnv_arch = "single_copy_or_pav"
+                tandem_frac = ""
+            else:
+                tandem_frac = f"{n_same_local / n_multi_haps:.3f}"
+                if n_same_local / n_multi_haps >= 0.75:
+                    cnv_arch = "local_tandem"
+                elif n_inter_ctg / n_multi_haps >= 0.50:
+                    cnv_arch = "dispersed_inter_chr"
+                elif n_same_dist / n_multi_haps >= 0.50:
+                    cnv_arch = "intra_chr_distant"
+                else:
+                    cnv_arch = "mixed_local_and_dispersed"
+
             cat_info = catalog.get(g, {})
             row = {
                 "gene": g,
@@ -1868,6 +2036,10 @@ def analyze_gfa(
                 "LN": seg_info[g][0],
                 "n_valid": n_val,
                 "cn_regime": reg,
+                "cnv_architecture": cnv_arch,
+                "multi_cn_haps": n_multi_haps,
+                "tandem_hap_frac": tandem_frac,
+                "ectopic_chr_targets": ";".join(sorted(ectopic_targets_by_gene.get(g, set()))),
                 "min_cn": mn_cn,
                 "median_cn": f"{med_cn:.2f}",
                 "mean_cn": f"{mean_cn:.3f}",
@@ -1938,6 +2110,7 @@ def analyze_gfa(
                 r[qcol] = q
 
     dom_level_counts: Counter = Counter()
+    arch_counts_sig: Counter = Counter()
     for r in cn_summary_rows:
         if r["kw_fdr_lineage"] < 0.05:
             jumps = [
@@ -1951,6 +2124,8 @@ def analyze_gfa(
             r["dominant_level"] = "unstructured"
         if r["cn_regime"] in {"low_copy_cnv", "moderate_cnv", "multicopy_array"}:
             dom_level_counts[r["dominant_level"]] += 1
+            if r["kw_fdr_lineage"] < 0.05:
+                arch_counts_sig[r["cnv_architecture"]] += 1
 
     # Cluster significantly stratified multi-copy CNVs at Bovinae and within-Bos taurus scopes
     sig_bov_recs = [r for r in multicopy_records if r["kw_fdr_grp7"] < 0.05]
@@ -2095,6 +2270,7 @@ def analyze_gfa(
         "n_segments": len(all_genes),
         "n_gfa_samples": len(gfa_samples),
         "n_annotated_samples": len(all_sids),
+        "applied_sample_aliases": applied_aliases,
         "unannotated_samples": unannotated,
         "unannotated_nearest_neighbors": unannotated_nn,
         "lineage_counts": dict(Counter(samples[s]["lineage"] for s in all_sids)),
@@ -2103,6 +2279,7 @@ def analyze_gfa(
             "top_pav_deletions": len(pav_rows),
             "allelic_splits": len(allelic_split_rows),
             "nonref_genes": len(nonref_rows),
+            "nonref_class_counts": dict(Counter(r["nonref_class"] for r in nonref_rows)),
             "multigene_cnv_blocks": len(blocks),
             "lineage_inversions": len(inv_rows),
             "lineage_inversions_multigene": sum(1 for r in inv_rows if r["inversion_class"] == "multi_gene"),
@@ -2111,6 +2288,7 @@ def analyze_gfa(
             "ectopic_ref_placement_anomalies": sum(1 for r in ectopic_rows if r["event_class"] == "ref_placement_anomaly"),
             "lineage_novel_edges_reported": min(1500, len(novel_edge_rows)),
             "lineage_lf_disruptions": len(lf_rows),
+            "lf_polarity_counts": dict(Counter(r["lf_polarity_class"] for r in lf_rows)),
             "cn_variable_genes": len(cn_summary_rows),
             "cnv_multicopy_total": len(multicopy_records),
             "cnv_multicopy_kw_fdr05": sum(1 for r in multicopy_records if r["kw_fdr_lineage"] < 0.05),
@@ -2120,6 +2298,7 @@ def analyze_gfa(
         "cn_analysis": {
             "cn_regime_counts": dict(regime_counts),
             "cnv_dominant_level_counts": dict(dom_level_counts),
+            "cnv_architecture_counts": dict(arch_counts_sig),
             "bovinae_modules": [
                 {"module_id": m["module_id"], "module_label": m["module_label"], "n_genes": m["n_genes"], "mean_silhouette": m["mean_silhouette"]}
                 for m in bov_modules
@@ -2144,8 +2323,18 @@ def main() -> None:
     parser.add_argument("--grouping-map", default="")
     parser.add_argument("--cluster-catalog", default="")
     parser.add_argument("--ref-sample", default="85D7A68E_0")
+    parser.add_argument("--sample-alias", action="append", default=[], help="OLD=NEW sample ID alias for GFA walk labels (repeatable).")
+    parser.add_argument("--ref-gtf", default="", help="Reference annotation GTF (.gtf or .gtf.gz) for gene biotype status.")
+    parser.add_argument("--ref-pep", default="", help="Reference protein FASTA (.faa or .faa.gz) for LOW QUALITY PROTEIN flags.")
     parser.add_argument("--outdir", required=True)
     args = parser.parse_args()
+
+    aliases: Dict[str, str] = {}
+    for spec in args.sample_alias:
+        if "=" not in spec:
+            raise ValueError(f"--sample-alias must be OLD=NEW, got {spec!r}")
+        old_id, new_id = spec.split("=", 1)
+        aliases[old_id.strip()] = new_id.strip()
 
     analyze_gfa(
         gfa_path=args.gfa,
@@ -2155,6 +2344,9 @@ def main() -> None:
         grouping_map_path=args.grouping_map,
         cluster_catalog_path=args.cluster_catalog,
         ref_sample=args.ref_sample,
+        sample_aliases=aliases,
+        ref_gtf_path=args.ref_gtf,
+        ref_pep_path=args.ref_pep,
     )
 
 

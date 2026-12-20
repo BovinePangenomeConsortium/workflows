@@ -1044,6 +1044,129 @@ class TestPangenePipeline(unittest.TestCase):
                     self.assertTrue(len(t1) > 0, msg=fname)
                     self.assertEqual(t1, t2, msg=fname)
 
+    def test_annotations_alias_and_gfa2matrix_no_d(self):
+        with open(os.path.join(REPO_ROOT, "snakepit", "pangene.smk"), "r", encoding="utf-8") as fh:
+            smk = fh.read()
+        self.assertNotIn("-d {input.clusters}", smk)
+        self.assertNotIn("collapse_paralogs", smk)
+        self.assertIn("get_pangene_sample_alias_flags()", smk)
+        self.assertIn("get_pangene_ref_annot_path(", smk)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gfa_path = os.path.join(tmp, "annot.gfa")
+            meta_csv = os.path.join(tmp, "meta.csv")
+            cat_tsv = os.path.join(tmp, "catalog.tsv")
+            ref_gtf = os.path.join(tmp, "ref.gtf.gz")
+            ref_pep = os.path.join(tmp, "ref.faa.gz")
+            outdir = os.path.join(tmp, "out")
+
+            # 10 haplotypes: 5 European Taurine (including REF_0), 5 Bison (one labeled 7FE8E942_2 in GFA -> B7C6E035_2 in metadata)
+            samples = [
+                ("REF", "0", "F", "Bos taurus", "Taurine", "Hereford", "All", "Y"),
+                ("TE1", "0", "F", "Bos taurus", "Taurine", "Angus", "All", ""),
+                ("TE2", "0", "F", "Bos taurus", "Taurine", "Holstein", "All", ""),
+                ("TE3", "0", "F", "Bos taurus", "Taurine", "Jersey", "All", ""),
+                ("TE4", "0", "F", "Bos taurus", "Taurine", "Simmental", "All", ""),
+                ("BI1", "0", "F", "Bison bison", "", "Plains Bison", "All", ""),
+                ("BI2", "0", "F", "Bison bison", "", "Plains Bison", "All", ""),
+                ("BI3", "0", "F", "Bison bison", "", "Wood Bison", "All", ""),
+                ("BI4", "0", "F", "Bison bison", "", "Wood Bison", "All", ""),
+                ("B7C6E035", "2", "F", "Bison bison", "", "American Bison", "All", ""),
+            ]
+            with open(meta_csv, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["Animal ID", "Haplotype", "Sex", "Species", "Subspecies", "Breed", "Graphs", "Reference annotation"])
+                w.writerows(samples)
+
+            with open(cat_tsv, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh, delimiter="\t")
+                w.writerow(["cluster_id", "rep_header", "gene_symbol", "original_rep_header", "n_members", "sources_present", "is_primary_present", "is_non_primary_only", "member_genes", "tier", "rep_aa_len", "n_exons", "description"])
+                w.writerow(["1", "SYCE1:NP_1", "SYCE1", "SYCE1:NP_1", "1", "ARS_UCD2.0_RefSeq", "1", "0", "SYCE1", "core", "300", "5", "synaptonemal"])
+                w.writerow(["2", "ADGRE2:XP_2", "ADGRE2", "ADGRE2:XP_2", "2", "Bosgru_T2T_RefSeq;RiverBuffalo_RefSeq", "0", "1", "ADGRE2", "curated", "800", "12", "adhesion"])
+                w.writerow(["3", "LOC_ACC:XP_3", "LOC_ACC", "LOC_ACC:XP_3", "1", "Banteng_RefSeq", "0", "1", "LOC_ACC", "curated", "250", "3", "accessory"])
+                w.writerow(["4", "DERIVED:NP_4", "DERIVED", "DERIVED:NP_4", "1", "ARS_UCD2.0_RefSeq", "1", "0", "DERIVED", "core", "300", "4", "derived"])
+                w.writerow(["5", "TAS2R41:XP_5", "TAS2R41", "TAS2R41:XP_5", "1", "Banteng_RefSeq", "0", "1", "TAS2R41", "curated", "325", "1", "taste receptor"])
+                w.writerow(["6", "OAS2:XP_6", "OAS2", "OAS2:XP_6", "1", "Tharparkar_RefSeq", "0", "1", "OAS2", "curated", "583", "9", "oligoadenylate isoform X2"])
+                w.writerow(["7", "TCP10L:XP_7", "TCP10L", "TCP10L:XP_7", "1", "Tharparkar_RefSeq", "0", "1", "TCP10L", "curated", "442", "10", "T-complex isoform X1"])
+
+            with gzip.open(ref_gtf, "wt", encoding="utf-8") as fh:
+                fh.write('4\tRefSeq\tgene\t1\t1000\t.\t+\t.\tgene "TAS2R41"; gene_biotype "protein_coding";\n')
+                fh.write('4\tRefSeq\tCDS\t1\t900\t.\t+\t0\tgene "TAS2R41"; protein_id "XP_002687168.3";\n')
+                fh.write('17\tRefSeq\tgene\t1\t1000\t.\t+\t.\tgene "OAS2"; gene_biotype "protein_coding";\n')
+                fh.write('17\tRefSeq\tCDS\t1\t900\t.\t+\t0\tgene "OAS2"; protein_id "NP_001019728.1";\n')
+                fh.write('1\tRefSeq\tgene\t1\t1000\t.\t+\t.\tgene "DERIVED"; gene_biotype "protein_coding";\n')
+
+            with gzip.open(ref_pep, "wt", encoding="utf-8") as fh:
+                fh.write(">XP_002687168.3 LOW QUALITY PROTEIN: taste receptor type 2 member 41 [Bos taurus]\nMAAAA\n")
+                fh.write(">NP_001019728.1 2'-5'-oligoadenylate synthase 2 [Bos taurus]\nMCCCC\n")
+
+            chr1_genes = ["A1", "A2", "A3", "TAND", "DISP", "DERIVED", "TAS2R41", "OAS2", "TCP10L", "A4", "A5", "A6"]
+            chr2_genes = ["B1", "B2", "B3", "B4", "B5", "B6"] + [f"C2F{i}" for i in range(30)]
+            nonref_genes = ["SYCE1", "ADGRE2", "LOC_ACC"]
+            with open(gfa_path, "w", encoding="utf-8") as fh:
+                for g in chr1_genes + chr2_genes + nonref_genes:
+                    fh.write(f"S\t{g}\t*\tLN:i:300\tng:i:10\tnc:i:10\tc1:i:10\tc2:i:0\tpp:Z:{g}:P1\n")
+                for aid, hap, _, sp, *_ in samples:
+                    w_aid = "7FE8E942" if (aid == "B7C6E035" and hap == "2") else aid
+                    is_bis = (sp == "Bison bison")
+                    w1 = [">A1", ">A2", ">A3"]
+                    w1.extend([">TAND"] * (2 if is_bis else 1))
+                    w1.extend([">DISP", ">DERIVED", ">TAS2R41", ">OAS2", ">TCP10L", ">A4", ">A5"])
+                    if aid != "REF":
+                        w1.append(">SYCE1")
+                        w1.append(">ADGRE2")
+                    if is_bis:
+                        w1.append(">LOC_ACC")
+                    w1.append(">A6")
+                    lf1 = [0] * len(w1)
+                    for idx, tok in enumerate(w1):
+                        g = tok[1:]
+                        if g == "DERIVED" and is_bis:
+                            lf1[idx] = 1
+                        elif g in {"TAS2R41", "OAS2", "TCP10L"} and not is_bis:
+                            lf1[idx] = 1
+                    fh.write(f"W\t{w_aid}\t{hap}\t1\t1\t10000\t{''.join(w1)}\tlf:B:i,{','.join(map(str, lf1))}\n")
+
+                    w2 = [">B1", ">B2", ">B3"]
+                    if is_bis:
+                        w2.append(">DISP")
+                    w2.extend([">B4", ">B5", ">B6"] + [f">C2F{i}" for i in range(30)])
+                    fh.write(f"W\t{w_aid}\t{hap}\t2\t1\t10000\t{''.join(w2)}\tlf:B:i,{','.join(['0']*len(w2))}\n")
+
+            res = pangene_analyze_gfa.analyze_gfa(
+                gfa_path=gfa_path,
+                metadata_path=meta_csv,
+                outdir=outdir,
+                cluster_catalog_path=cat_tsv,
+                ref_sample="REF_0",
+                sample_aliases={"7FE8E942_2": "B7C6E035_2"},
+                ref_gtf_path=ref_gtf,
+                ref_pep_path=ref_pep,
+            )
+            self.assertEqual(res["n_annotated_samples"], 10)
+            self.assertEqual(res["unannotated_samples"], [])
+            self.assertEqual(res["applied_sample_aliases"], {"7FE8E942_2": "B7C6E035_2"})
+            self.assertEqual(res["lineage_counts"]["Bison"], 5)
+
+            with open(os.path.join(outdir, "gene_copy_number_summary.tsv"), encoding="utf-8") as fh:
+                cn_rows = {r["gene"]: r for r in csv.DictReader(fh, delimiter="\t")}
+            self.assertEqual(cn_rows["TAND"]["cnv_architecture"], "local_tandem")
+            self.assertEqual(cn_rows["DISP"]["cnv_architecture"], "dispersed_inter_chr")
+            self.assertEqual(cn_rows["DISP"]["ectopic_chr_targets"], "2")
+
+            with open(os.path.join(outdir, "nonref_genes.tsv"), encoding="utf-8") as fh:
+                nr_rows = {r["gene"]: r for r in csv.DictReader(fh, delimiter="\t")}
+            self.assertEqual(nr_rows["SYCE1"]["nonref_class"], "ref_assembly_dropout")
+            self.assertEqual(nr_rows["ADGRE2"]["nonref_class"], "core_bovinae_unannotated_in_ars")
+            self.assertEqual(nr_rows["LOC_ACC"]["nonref_class"], "polymorphic_or_lineage_accessory")
+
+            with open(os.path.join(outdir, "lineage_lf_disruptions.tsv"), encoding="utf-8") as fh:
+                lf_rows = {r["gene"]: r for r in csv.DictReader(fh, delimiter="\t")}
+            self.assertEqual(lf_rows["DERIVED"]["lf_polarity_class"], "derived_lineage_disruption")
+            self.assertEqual(lf_rows["TAS2R41"]["lf_polarity_class"], "taurus_lqp_or_pseudogene")
+            self.assertEqual(lf_rows["OAS2"]["lf_polarity_class"], "isoform_or_ref_self_qc_divergence")
+            self.assertEqual(lf_rows["TCP10L"]["lf_polarity_class"], "unannotated_in_ars_multiexon_candidate")
+
 
 if __name__ == "__main__":
     unittest.main()

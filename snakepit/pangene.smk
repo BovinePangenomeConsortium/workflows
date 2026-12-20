@@ -97,6 +97,33 @@ def pangene_target_outputs():
     ]
 
 
+def get_pangene_sample_alias_flags():
+    raw = pangene_cfg("sample_aliases", {})
+    pairs = []
+    if isinstance(raw, dict):
+        for k, v in sorted(raw.items()):
+            ks, vs = str(k).strip(), str(v).strip()
+            if ks and vs:
+                pairs.append(f"--sample-alias {ks}={vs}")
+    elif isinstance(raw, str) and raw.strip():
+        for item in raw.split(","):
+            item = item.strip()
+            if "=" in item:
+                pairs.append(f"--sample-alias {item}")
+    return " ".join(pairs)
+
+
+def get_pangene_ref_annot_path(peptides_name, kind):
+    if is_panproteome(peptides_name):
+        sources = config["panproteomes"][peptides_name].get("sources", {})
+        if "ARS_UCD2.0_RefSeq" in sources:
+            if kind == "gtf":
+                return "analyses/pangene/peptides/ARS_UCD2.0_RefSeq.gtf.gz"
+            if kind == "pep":
+                return "analyses/pangene/peptides/ARS_UCD2.0_RefSeq.pep.faa.gz"
+    return []
+
+
 def get_pangene_bundle_inputs(wildcards):
     deps = {
         "gfa": [],
@@ -479,21 +506,12 @@ pangene -N {input.paf} > {output.gfa}
 rule pangene_matrix:
     input:
         gfa=rules.pangene_gfa.output["gfa"],
-        clusters=lambda wildcards: (
-            f"analyses/pangene/peptides/{wildcards.peptides}.pep.{wildcards.clustered}.clstr"
-            if wildcards.clustered != "unclustered"
-            else []
-        ),
     output:
         tsv="analyses/pangene/{graph}.{peptides}.{clustered}.tsv",
-    params:
-        collapse_paralogs=lambda wildcards, input: (
-            f"-d {input.clusters}" if wildcards.clustered != "unclustered" else ""
-        ),
     localrule: True
     shell:
         """
-pangene.js gfa2matrix -c {params.collapse_paralogs} {input.gfa} > {output.tsv}
+pangene.js gfa2matrix -c {input.gfa} > {output.tsv}
         """
 
 
@@ -524,6 +542,8 @@ rule pangene_lineage_analysis:
         grouping_map=lambda wildcards: (
             pangene_cfg("grouping_map") if pangene_cfg("grouping_map") else []
         ),
+        ref_gtf=lambda wildcards: get_pangene_ref_annot_path(wildcards.peptides, "gtf"),
+        ref_pep=lambda wildcards: get_pangene_ref_annot_path(wildcards.peptides, "pep"),
     output:
         summary="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}/summary.json",
         expansions="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}/top_cnv_expansions.tsv",
@@ -542,6 +562,9 @@ rule pangene_lineage_analysis:
         catalog_flag=lambda wildcards, input: f"--cluster-catalog {input.catalog}" if input.catalog else "",
         pca_flag=lambda wildcards, input: f"--pca {input.pca}" if input.pca else "",
         map_flag=lambda wildcards, input: f"--grouping-map {input.grouping_map}" if input.grouping_map else "",
+        alias_flags=lambda wildcards: get_pangene_sample_alias_flags(),
+        ref_gtf_flag=lambda wildcards, input: f"--ref-gtf {input.ref_gtf}" if input.ref_gtf else "",
+        ref_pep_flag=lambda wildcards, input: f"--ref-pep {input.ref_pep}" if input.ref_pep else "",
     threads: 1
     resources:
         mem_mb_per_cpu=4000,
@@ -555,6 +578,9 @@ python3 {workflow.basedir}/scripts/pangene_analyze_gfa.py \
   {params.catalog_flag} \
   {params.pca_flag} \
   {params.map_flag} \
+  {params.alias_flags} \
+  {params.ref_gtf_flag} \
+  {params.ref_pep_flag} \
   --outdir {params.outdir}
         """
 
@@ -590,13 +616,12 @@ pangene -N "$tmpdir"/*.paf > {output.gfa}
 rule pangene_matrix_tiered:
     input:
         gfa=rules.pangene_tiered.output["gfa"],
-        clusters="analyses/pangene/peptides/{peptides}.pep.{clustered}.tier_{tier}.clstr",
     output:
         tsv="analyses/pangene/{graph}.{peptides}.{clustered}.{tier}.tsv",
     localrule: True
     shell:
         """
-pangene.js gfa2matrix -c -d {input.clusters} {input.gfa} > {output.tsv}
+pangene.js gfa2matrix -c {input.gfa} > {output.tsv}
         """
 
 
@@ -623,6 +648,8 @@ rule pangene_lineage_analysis_tiered:
         grouping_map=lambda wildcards: (
             pangene_cfg("grouping_map") if pangene_cfg("grouping_map") else []
         ),
+        ref_gtf=lambda wildcards: get_pangene_ref_annot_path(wildcards.peptides, "gtf"),
+        ref_pep=lambda wildcards: get_pangene_ref_annot_path(wildcards.peptides, "pep"),
     output:
         summary="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}.{tier}/summary.json",
         expansions="analyses/pangene/lineage_events/{graph}.{peptides}.{clustered}.{tier}/top_cnv_expansions.tsv",
@@ -640,6 +667,9 @@ rule pangene_lineage_analysis_tiered:
         ref_sample=lambda wildcards: pangene_cfg("ref_sample", "85D7A68E_0"),
         pca_flag=lambda wildcards, input: f"--pca {input.pca}" if input.pca else "",
         map_flag=lambda wildcards, input: f"--grouping-map {input.grouping_map}" if input.grouping_map else "",
+        alias_flags=lambda wildcards: get_pangene_sample_alias_flags(),
+        ref_gtf_flag=lambda wildcards, input: f"--ref-gtf {input.ref_gtf}" if input.ref_gtf else "",
+        ref_pep_flag=lambda wildcards, input: f"--ref-pep {input.ref_pep}" if input.ref_pep else "",
     threads: 1
     resources:
         mem_mb_per_cpu=4000,
@@ -653,6 +683,9 @@ python3 {workflow.basedir}/scripts/pangene_analyze_gfa.py \
   --cluster-catalog {input.catalog} \
   {params.pca_flag} \
   {params.map_flag} \
+  {params.alias_flags} \
+  {params.ref_gtf_flag} \
+  {params.ref_pep_flag} \
   --outdir {params.outdir}
         """
 
