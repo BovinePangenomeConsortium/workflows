@@ -1378,10 +1378,29 @@ def run_analysis(args: argparse.Namespace) -> None:
             d["lineage_class"] = lclass
             lin_rows.append(d)
 
+    fam_prev_map = {
+        d["id"]: (
+            d["n_t_hi"] / max(1, d["tot_t_hi"]),
+            d["n_i_hi"] / max(1, d["tot_i_hi"]),
+        )
+        for d in lin_rows
+        if d["level"] == "family"
+    }
+    for d in lin_rows:
+        if d["lineage_class"] == "SHARED_OR_POLYMORPHIC":
+            d["interpretation_note"] = "SHARED"
+        elif (
+            d["level"] == "subfamily"
+            and min(fam_prev_map.get(d["family_id"], (0.0, 0.0))) >= 0.50
+        ):
+            d["interpretation_note"] = "SUBFAMILY_TEMPLATE_SWITCH_WITHIN_SHARED_FAMILY"
+        else:
+            d["interpretation_note"] = "TRUE_FAMILY_TURNOVER"
+
     lin_rows.sort(
         key=lambda d: (
             0 if d["lineage_class"] != "SHARED_OR_POLYMORPHIC" else 1,
-            d["level"],
+            0 if d["level"] == "family" else 1,
             d["q_it_hi"],
             -(abs(d["rho_hi"]) if not math.isnan(d["rho_hi"]) else 0.0),
         )
@@ -1420,6 +1439,7 @@ def run_analysis(args: argparse.Namespace) -> None:
                 "all_ind_mean_mb",
                 "outgroup_species_summary",
                 "lineage_class",
+                "interpretation_note",
             ]
         )
         for d in lin_rows:
@@ -1454,6 +1474,7 @@ def run_analysis(args: argparse.Namespace) -> None:
                     f"{d['m_i_all']:.3f}",
                     d["out_str"],
                     d["lineage_class"],
+                    d["interpretation_note"],
                 ]
             )
 
@@ -1482,6 +1503,7 @@ def run_analysis(args: argparse.Namespace) -> None:
     for subset_name, slist, feat_src in (
         ("all", pca_all_samples, sub_bp),
         ("high_completeness", pca_hi_samples, sub_bp),
+        ("high_completeness_families", pca_hi_samples, fam_bp),
         ("bovinae_meaningful", bovinae_meaningful_samples, fam_bp),
     ):
         if len(slist) < 6:
@@ -1928,11 +1950,11 @@ def run_analysis(args: argparse.Namespace) -> None:
 
     lines.append("## 5. Label-Free Satellite PCA & Lineage Turnover\n")
     if pca_summary_info:
-        for sname in ("all", "high_completeness", "bovinae_meaningful"):
+        for sname in ("all", "high_completeness", "high_completeness_families", "bovinae_meaningful"):
             plist = pca_summary_info.get(sname)
             if not plist:
                 continue
-            unit_lbl = "families" if sname == "bovinae_meaningful" else "subfamilies"
+            unit_lbl = "families" if sname in ("bovinae_meaningful", "high_completeness_families") else "subfamilies"
             lines.append(
                 f"### PCA Subset: `{sname}` (`N={plist[0]['n']}`, `P={plist[0]['p']}` {unit_lbl})\n"
             )
@@ -1953,15 +1975,15 @@ def run_analysis(args: argparse.Namespace) -> None:
     if lin_hits:
         lines.append("### Lineage-Differentiated Satellites\n")
         lines.append(
-            "| Level | ID | Ref | Class | Hi Taur | Hi Ind | rho(SNPs, hi) | FDR q | Outgroups |"
+            "| Level | ID | Ref | Class | Hi Taur | Hi Ind | rho(SNPs, hi) | FDR q | Outgroups | Note |"
         )
-        lines.append("|---|---|---|---|---|---|---|---|---|")
+        lines.append("|---|---|---|---|---|---|---|---|---|---|")
         for d in lin_hits[:25]:
             lines.append(
                 f"| {d['level']} | `{d['id']}` | `{d['ref_name']}` | `{d['lineage_class']}` | "
                 f"{d['n_t_hi']}/{d['tot_t_hi']} ({d['m_t_hi']:.1f}Mb) | "
                 f"{d['n_i_hi']}/{d['tot_i_hi']} ({d['m_i_hi']:.1f}Mb) | "
-                f"{fmt_num(d['rho_hi'], 3)} | {fmt_sci(d['q_it_hi'])} | `{d['out_str']}` |"
+                f"{fmt_num(d['rho_hi'], 3)} | {fmt_sci(d['q_it_hi'])} | `{d['out_str']}` | `{d['interpretation_note']}` |"
             )
         lines.append("")
 

@@ -251,12 +251,12 @@ def find_telomere_blocks(
 
 
 def parse_paf(
-    paf_path: Path, catalog_map: dict[str, str]
-) -> tuple[dict[str, tuple[int, str, int]], list[tuple[str, str, int, int, str]]]:
-    """Parse PAF returning (earliest_sat_by_chrom, strand_intervals_list)."""
+    paf_path: Path, catalog_map: dict[str, str], min_aln_bp: int = 1000
+) -> tuple[dict[str, tuple[int, str, int]], list[tuple]]:
+    """Parse PAF via global non-overlapping sweep returning (earliest_sat, polarity_summary)."""
     earliest: dict[str, tuple[int, str, int]] = {}  # chrom -> (start, fam, cov_bp)
-    by_chr_fam: collections.defaultdict[
-        tuple[str, str], list[tuple[int, int, str]]
+    cands_by_chr: collections.defaultdict[
+        str, list[tuple[int, int, int, int, str, str]]
     ] = collections.defaultdict(list)
 
     with open_text(paf_path) as fin:
@@ -272,8 +272,12 @@ def parse_paf(
             strand = toks[4]
             tname = toks[5]
             aln_bp = qend - qstart
-            if aln_bp < 400:
+            if aln_bp < min_aln_bp:
                 continue
+            try:
+                nmatch = int(toks[9])
+            except ValueError:
+                nmatch = aln_bp
             ch, is_placed, off = parse_pansn(qname)
             if not is_placed or ch == "MT":
                 continue
@@ -286,37 +290,74 @@ def parse_paf(
                     fam = next(g for g in m.groups() if g is not None)
                 else:
                     fam = tname
-            if aln_bp >= 1000:
-                prev = earliest.get(ch)
-                if prev is None or gstart < prev[0]:
-                    earliest[ch] = (gstart, fam, aln_bp)
-            by_chr_fam[(ch, fam)].append((gstart, gend, strand))
+            cands_by_chr[ch].append((nmatch, aln_bp, gstart, gend, strand, fam))
 
-    polarity_records: list[tuple[str, str, int, int, str]] = []
-    # Keep sorted intervals per (chrom, fam) via returned summary stats instead
+    bucket_bp = 100_000
+    by_chr_fam: collections.defaultdict[
+        tuple[str, str], list[tuple[int, int, str]]
+    ] = collections.defaultdict(list)
+
+    for ch, cands in cands_by_chr.items():
+        # Highest-scoring non-overlapping primary blocks win per chromosome
+        cands.sort(key=lambda t: (-t[0], -t[1], t[2]))
+        buckets: collections.defaultdict[int, list[tuple[int, int]]] = collections.defaultdict(list)
+        accepted: list[tuple[int, int, str, str]] = []
+        for _, aln_bp, s, e, st, fam in cands:
+            b0, b1 = s // bucket_bp, (e - 1) // bucket_bp
+            seen: set[tuple[int, int]] = set()
+            ov_bp = 0
+            for bk in range(b0, b1 + 1):
+                for a_s, a_e in buckets.get(bk, ()):
+                    if (a_s, a_e) in seen:
+                        continue
+                    seen.add((a_s, a_e))
+                    lo = s if s > a_s else a_s
+                    hi = e if e < a_e else a_e
+                    if hi > lo:
+                        ov_bp += hi - lo
+            if ov_bp <= 0.20 * aln_bp:
+                for bk in range(b0, b1 + 1):
+                    buckets[bk].append((s, e))
+                accepted.append((s, e, st, fam))
+        if not accepted:
+            continue
+        accepted.sort(key=lambda t: t[0])
+        # Find earliest >=5 kb tandem cluster (gap <= 10 kb) so lone 1 kb hits don't shadow centromere start
+        cl_s, cl_e, cl_cov, cl_fam = accepted[0][0], accepted[0][1], accepted[0][1] - accepted[0][0], accepted[0][3]
+        chosen_earliest: tuple[int, str, int] | None = None
+        for s, e, _, fam in accepted[1:]:
+            if s <= cl_e + 10_000:
+                if e > cl_e:
+                    cl_e = e
+                cl_cov += e - s
+            else:
+                if cl_cov >= 5000:
+                    chosen_earliest = (cl_s, cl_fam, cl_cov)
+                    break
+                cl_s, cl_e, cl_cov, cl_fam = s, e, e - s, fam
+        if chosen_earliest is None and cl_cov >= 5000:
+            chosen_earliest = (cl_s, cl_fam, cl_cov)
+        if chosen_earliest is None:
+            chosen_earliest = (accepted[0][0], accepted[0][3], accepted[0][1] - accepted[0][0])
+        earliest[ch] = chosen_earliest
+        for s, e, st, fam in accepted:
+            by_chr_fam[(ch, fam)].append((s, e, st))
+
     pol_summary: list[tuple] = []
     for (ch, fam), ivs in by_chr_fam.items():
         ivs.sort()
-        # Filter deeply nested shorter hits inside longer hits on opposite strand
-        filtered: list[tuple[int, int, str]] = []
-        last_e = -1
-        for s, e, st in ivs:
-            if s < last_e - 200 and e <= last_e:
-                continue
-            filtered.append((s, e, st))
-            last_e = max(last_e, e)
-        tot_bp = sum(e - s for s, e, _ in filtered)
-        if tot_bp < 10_000 or len(filtered) < 3:
+        tot_bp = sum(e - s for s, e, _ in ivs)
+        if tot_bp < 50_000:
             continue
         switches = sum(
-            1 for idx in range(len(filtered) - 1) if filtered[idx][2] != filtered[idx + 1][2]
+            1 for idx in range(len(ivs) - 1) if ivs[idx][2] != ivs[idx + 1][2]
         )
-        plus_bp = sum(e - s for s, e, st in filtered if st == "+")
+        plus_bp = sum(e - s for s, e, st in ivs if st == "+")
         pol_summary.append(
             (
                 ch,
                 fam,
-                len(filtered),
+                len(ivs),
                 tot_bp,
                 switches,
                 switches / max(0.01, tot_bp / 1e6),

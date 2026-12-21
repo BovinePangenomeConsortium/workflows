@@ -613,6 +613,37 @@ def write_manifest(
     (out_dir / "README.md").write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
 
+def resolve_sibling_script(script_name: str, scripts_dir: Path | None = None) -> Path:
+    """Resolve sibling analysis script across direct runs and Snakemake source-cache staging."""
+    checked: list[Path] = []
+    if scripts_dir is not None:
+        cand = scripts_dir / script_name
+        checked.append(cand)
+        if cand.is_file():
+            return cand
+
+    self_path = Path(__file__).resolve()
+    local_cand = self_path.parent / script_name
+    checked.append(local_cand)
+    if local_cand.is_file():
+        return local_cand
+
+    parts = self_path.parts
+    if "snakemake-runtime-cache" in parts:
+        idx = parts.index("snakemake-runtime-cache")
+        if idx + 3 < len(parts) and parts[idx + 2] == "file":
+            orig_dir = Path("/").joinpath(*parts[idx + 3 :]).parent
+            orig_cand = orig_dir / script_name
+            checked.append(orig_cand)
+            if orig_cand.is_file():
+                return orig_cand
+
+    checked_str = ", ".join(str(p) for p in checked)
+    raise FileNotFoundError(
+        f"Could not locate sibling script '{script_name}'. Checked: {checked_str}"
+    )
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--graph", required=True)
@@ -636,6 +667,12 @@ def main() -> None:
     p.add_argument("--multi-alleles", type=Path, default=None)
     p.add_argument("--qc-summary", type=Path, default=None)
     p.add_argument("--eigenvec", type=Path, default=None)
+    p.add_argument(
+        "--scripts-dir",
+        type=Path,
+        default=None,
+        help="Optional directory containing sibling satellite scripts",
+    )
     p.add_argument(
         "--privacy-mode",
         action=argparse.BooleanOptionalAction,
@@ -700,7 +737,6 @@ def main() -> None:
             )
 
     # 2. Run sibling cohort analysis scripts into bundle subdirectories
-    script_dir = Path(__file__).resolve().parent
     priv_flag = "--privacy-mode" if args.privacy_mode else "--no-privacy-mode"
     qc_flags = ["--qc-summary", str(args.qc_summary)] if args.qc_summary and args.qc_summary.exists() else []
     ev_flags = ["--eigenvec", str(args.eigenvec)] if args.eigenvec and args.eigenvec.exists() else []
@@ -715,7 +751,8 @@ def main() -> None:
         end_flags += ["--multi-alleles", str(args.multi_alleles)]
 
     def run_sub(script_name: str, extra: list[str]) -> None:
-        cmd = [sys.executable, "-B", str(script_dir / script_name)] + extra
+        script_path = resolve_sibling_script(script_name, args.scripts_dir)
+        cmd = [sys.executable, "-B", str(script_path)] + extra
         subprocess.run(cmd, check=True)
 
     run_sub(
@@ -744,6 +781,9 @@ def main() -> None:
             "--unified-abun", str(args.unified_abun),
             "--chrom-summary", str(args.chrom_summary),
             "--catalog-summary", str(args.catalog_summary),
+            "--catalog", str(args.catalog),
+            "--srf-csv", str(args.srf_csv),
+            "--membership", str(args.membership),
             "--metadata", str(args.metadata),
             *qc_flags,
             *ev_flags,

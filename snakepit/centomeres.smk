@@ -620,6 +620,8 @@ def _sat_eigenvec_path(graph):
     for cand in (
         f"analyses/QC/PCA/{graph}.biSNPs.eigenvec",
         f"analyses/QC/PCA/{graph}.all.eigenvec",
+        f"analyses/{graph}.biSNPs.eigenvec",
+        f"analyses/{graph}.all.eigenvec",
         f"{graph}.biSNPs.eigenvec",
         f"{graph}.all.eigenvec",
     ):
@@ -731,6 +733,11 @@ rule satellite_results:
         report="analyses/satellites/results/{graph}/report/{graph}.interpretation_report.md",
     params:
         script=workflow.source_path("../scripts/build_satellite_results.py"),
+        cohort_script=workflow.source_path("../scripts/analyze_satellite_cohort.py"),
+        abun_script=workflow.source_path("../scripts/summarize_satellite_abundance.py"),
+        hap_script=workflow.source_path("../scripts/build_satellite_haplotypes.py"),
+        arch_script=workflow.source_path("../scripts/analyze_chrom_architecture.py"),
+        scripts_dir=str(Path(workflow.basedir) / "scripts"),
         out_dir="analyses/satellites/results/{graph}",
         qc_flag=lambda wc: (
             f"--qc-summary {p}" if (p := _sat_qc_path(wc.graph)) else ""
@@ -747,6 +754,7 @@ rule satellite_results:
     shell:
         """
 python3 {params.script} \
+  --scripts-dir {params.scripts_dir} \
   --graph {wildcards.graph} \
   --out-dir {params.out_dir} \
   --metadata {input.metadata} \
