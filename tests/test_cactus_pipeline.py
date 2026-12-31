@@ -364,6 +364,63 @@ class MinimalCactusTests(unittest.TestCase):
             finally:
                 os.chdir(old_cwd)
 
+    def test_spooled_out_of_tree_sbatch_resolves_report_script(self) -> None:
+        launcher = SCRIPTS_DIR / "run_cactus_pangenome_toil.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            spool_dir = t / "spool"
+            spool_dir.mkdir()
+            spooled = spool_dir / "slurm_script"
+            spooled.write_bytes(launcher.read_bytes())
+            spooled.chmod(0o755)
+
+            mock_bin = t / "mock_bin"
+            mock_bin.mkdir()
+            scontrol = mock_bin / "scontrol"
+            scontrol.write_text(
+                f"#!/usr/bin/env bash\necho '   Command={launcher} BosTaurus_n1'\n",
+                encoding="utf-8",
+            )
+            scontrol.chmod(0o755)
+            for tool in ("cactus_consolidated", "minigraph", "hal2vg", "vg", "gfaffix"):
+                stub = mock_bin / tool
+                stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                stub.chmod(0o755)
+            mock_cactus = mock_bin / "cactus-pangenome"
+            mock_cactus.write_text(
+                "#!/usr/bin/env bash\n"
+                "while [[ $# -gt 0 ]]; do\n"
+                "  if [[ \"$1\" == \"--logFile\" ]]; then echo '[2026-12-31T12:00:00+0000] [I] toil-rt: Successfully ran \"vg gbwt --out graph.gbz\" in 12.0s' > \"$2\"; shift 2; else shift; fi\n"
+                "done\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            mock_cactus.chmod(0o755)
+
+            workdir = t / "workdir"
+            out_dir = workdir / "analyses" / "cactus" / "BosTaurus_n1"
+            out_dir.mkdir(parents=True)
+            (out_dir / "seqfile.tsv").write_text("85D7A68E#0\t/data/85D7A68E_0.fa.gz\n", encoding="utf-8")
+            (out_dir / "cactus_config.xml").write_text(BASE_XML, encoding="utf-8")
+
+            env = {
+                **os.environ,
+                "PATH": f"{mock_bin}:{os.environ['PATH']}",
+                "BATCH_SYSTEM": "single_machine",
+                "BINARIES_MODE": "local",
+                "CACTUS_VENV": "",
+                "VIRTUAL_ENV": "",
+                "SLURM_JOB_ID": "999999",
+                "SLURM_SUBMIT_DIR": str(workdir),
+                "JOBSTORE": str(t / "js"),
+            }
+            subprocess.run(["bash", str(spooled), "BosTaurus_n1"], cwd=workdir, env=env, check=True, capture_output=True, text=True)
+            timings = out_dir / "logs" / "step_timings.tsv"
+            hotspots = out_dir / "logs" / "command_hotspots.tsv"
+            self.assertTrue(timings.exists())
+            self.assertTrue(hotspots.exists())
+            self.assertIn("vg_gbwt", hotspots.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

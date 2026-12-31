@@ -8,8 +8,22 @@
 set -euo pipefail
 
 # Usage: [CACTUS_ROOT=/path/to/cactus] [CACTUS_VENV=/path/to/activate] sbatch scripts/run_cactus_pangenome_toil.sh [GRAPH] [extra args...]
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ ! -f "${SCRIPT_DIR}/cactus_benchmark_report.py" && -n "${SLURM_SUBMIT_DIR:-}" ]]; then SCRIPT_DIR="${SLURM_SUBMIT_DIR}/scripts"; fi
+if [[ -z "${SCRIPT_DIR:-}" || ! -f "${SCRIPT_DIR}/cactus_benchmark_report.py" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+if [[ ! -f "${SCRIPT_DIR}/cactus_benchmark_report.py" && -n "${WORKFLOW_ROOT:-}" && -f "${WORKFLOW_ROOT}/scripts/cactus_benchmark_report.py" ]]; then
+  SCRIPT_DIR="${WORKFLOW_ROOT}/scripts"
+fi
+if [[ ! -f "${SCRIPT_DIR}/cactus_benchmark_report.py" && -n "${SLURM_SUBMIT_DIR:-}" && -f "${SLURM_SUBMIT_DIR}/scripts/cactus_benchmark_report.py" ]]; then
+  SCRIPT_DIR="${SLURM_SUBMIT_DIR}/scripts"
+fi
+if [[ ! -f "${SCRIPT_DIR}/cactus_benchmark_report.py" && -n "${SLURM_JOB_ID:-}" ]] && command -v scontrol >/dev/null 2>&1; then
+  _slurm_cmd="$(scontrol show job "${SLURM_JOB_ID}" 2>/dev/null | sed -n 's/^[[:space:]]*Command=\(.*\)$/\1/p' | head -n1)"
+  _slurm_cmd="${_slurm_cmd%% *}"
+  if [[ -n "${_slurm_cmd}" && -f "$(dirname "${_slurm_cmd}")/cactus_benchmark_report.py" ]]; then
+    SCRIPT_DIR="$(dirname "${_slurm_cmd}")"
+  fi
+fi
 GRAPH="Bovina"; if [[ $# -gt 0 && "$1" != -* ]]; then GRAPH="$1"; shift; fi
 OUT_DIR="${OUT_DIR:-analyses/cactus/${GRAPH}}"
 SEQFILE="${SEQFILE:-${OUT_DIR}/seqfile.tsv}"
@@ -175,10 +189,13 @@ for mod, attr in (("cactus", "__file__"), ("cactus.shared.version", "cactus_comm
   printf 'cmd='; printf ' %q' "${CMD[@]}"; echo
 } > "${PROVENANCE}"
 
-T0="$(python3 -c 'import time; print(f"{time.time():.3f}")')"
+T0="$(python3 -c 'import time; print("%.3f" % time.time())')"
 finalize() {
   local exit_rc=$?
-  local wall="${WALL_SEC:-$(python3 -c 'import sys,time; print(f"{max(0.0,time.time()-float(sys.argv[1])):.3f}")' "${T0}")}"
+  local wall="${WALL_SEC:-}"
+  if [[ -z "${wall}" ]]; then
+    wall="$(python3 -c 'import sys,time; print("%.3f" % max(0.0,time.time()-float(sys.argv[1])))' "${T0}")"
+  fi
   if command -v toil >/dev/null 2>&1 && [[ -e "${JOBSTORE}" ]]; then
     toil stats "${JOBSTORE}" > "${OUT_DIR}/logs/toil_stats.txt" 2>/dev/null || true
     toil stats --raw "${JOBSTORE}" > "${RAW_STATS}" 2>/dev/null || true

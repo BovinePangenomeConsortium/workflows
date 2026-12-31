@@ -151,6 +151,7 @@ rule cactus_make_seqfile:
 
         seqfile_path = Path(output.seqfile)
         seqfile_path.parent.mkdir(parents=True, exist_ok=True)
+        (seqfile_path.parent.parent / "logs").mkdir(parents=True, exist_ok=True)
         prepared_ref_fa = _prepare_cactus_reference_fasta(
             ref_src_fa,
             seqfile_path.parent / ref_out_name,
