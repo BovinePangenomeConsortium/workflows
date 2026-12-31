@@ -56,8 +56,8 @@ rm -rf {params._dir}/artiodactyla_odb12
 rule align_assembly_to_reference:
     input:
         fasta=rules.panSN_renaming.output["fasta"][0],
-        reference=lambda wildcards: config["references"][wildcards.reference],
-        reference_fai=lambda wildcards: f"{config['references'][wildcards.reference]}.fai",
+        reference=lambda wildcards: resolve_reference_fasta(wildcards.reference),
+        reference_fai=lambda wildcards: f"{resolve_reference_fasta(wildcards.reference)}.fai",
     output:
         paf="analyses/QC/reference_alignment/{sample}.{reference}.asm.paf",
     params:
@@ -75,7 +75,7 @@ minimap2 -t {threads} {params.mm2_opt} {input.reference} {input.fasta} > {output
 rule calculate_variant_level:
     input:
         paf=rules.align_assembly_to_reference.output["paf"],
-        reference=lambda wildcards: config["references"][wildcards.reference],
+        reference=lambda wildcards: resolve_reference_fasta(wildcards.reference),
     output:
         vcf=multiext(
             "analyses/QC/reference_alignment/{sample}.{reference}.vcf.gz", "", ".csi"
@@ -94,7 +94,7 @@ bcftools view --write-index -o {output.vcf[0]}
 
 rule bedtools_makewindows:
     input:
-        fai=lambda wildcards: f"{config['references'][wildcards.reference]}.fai",
+        fai=lambda wildcards: f"{resolve_reference_fasta(wildcards.reference)}.fai",
     output:
         bed="analyses/QC/variant_density/{reference}.{size}.bed",
     localrule: True
@@ -148,7 +148,7 @@ paste <(awk -v OFS='\\t' 'BEGIN {{print "chromosome","start"}} {{print $1,$2}}' 
 rule calculate_reference_coverage:
     input:
         paf=rules.align_assembly_to_reference.output["paf"],
-        fai=lambda wildcards: f"{config['references'][wildcards.reference]}.fai",
+        fai=lambda wildcards: f"{resolve_reference_fasta(wildcards.reference)}.fai",
     output:
         bed="analyses/QC/reference_alignment/{sample}.{reference}.covered.bed",
     threads: 1
@@ -172,12 +172,12 @@ rule summarise_sample_metrics:
         busco=rules.calculate_gene_completeness.output["metrics"][0],
         variants=expand(
             rules.calculate_variant_level.output["vcf"],
-            reference=REFERENCE_ID,
+            reference=LINEAR_REFERENCE_ID,
             allow_missing=True,
         ),
         bed=expand(
             rules.calculate_reference_coverage.output["bed"],
-            reference=REFERENCE_ID,
+            reference=LINEAR_REFERENCE_ID,
             allow_missing=True,
         ),
     output:
@@ -238,9 +238,9 @@ rule bcftools_merge:
         vcf=expand(
             rules.calculate_variant_level.output["vcf"][0],
             sample=determine_pangenome_samples,
-            reference=REFERENCE_ID,
+            reference=LINEAR_REFERENCE_ID,
         ),
-        fasta=config["references"][REFERENCE_ID],
+        fasta=lambda wildcards: resolve_reference_fasta(),
     output:
         vcf=multiext("analyses/QC/VCF/{graph}.vcf.gz", "", ".csi"),
     params:

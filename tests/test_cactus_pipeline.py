@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import csv
+import gzip
+import importlib.util
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -75,9 +78,23 @@ class MinimalCactusTests(unittest.TestCase):
             self.assertIn("--slurmMemPerCpu", res.stdout)
             self.assertIn("--stats", res.stdout)
             self.assertIn("--realTimeLogging", res.stdout)
+            self.assertIn("--mgCores 16", res.stdout)
+            self.assertIn("--indexCores 32", res.stdout)
+            self.assertEqual(res.stdout.count("--consCores"), 1)
             self.assertIn("--consCores 32", res.stdout)
             self.assertNotIn("--hal", res.stdout)
             self.assertNotIn("--restart", res.stdout)
+
+            with self.subTest(auto_ref_and_default_cores="from_seqfile"):
+                seqfile_hex = t / "seqfile_hex.tsv"
+                seqfile_hex.write_text("85D7A68E#0\t/cluster/work/agc_3/85D7A68E_0.fa.gz\n", encoding="utf-8")
+                auto_env = {k: v for k, v in env.items() if k != "REFERENCE"}
+                auto_env["SEQFILE"] = str(seqfile_hex)
+                res_auto = subprocess.run(["bash", str(launcher), "Bovina"], env=auto_env, capture_output=True, text=True, check=True)
+                self.assertIn("--reference 85D7A68E#0", res_auto.stdout)
+                self.assertIn("--mgCores 16", res_auto.stdout)
+                self.assertIn("--consCores 32", res_auto.stdout)
+                self.assertIn("--indexCores 32", res_auto.stdout)
 
             root = ET.parse(out_dir / "cactus_config.xml").getroot()
             gm, gms = root.find(".//graphmap"), root.find(".//graphmap_split")
@@ -204,6 +221,142 @@ class MinimalCactusTests(unittest.TestCase):
             with mid_hot.open("r", encoding="utf-8") as fin:
                 mid_jobs = [r for r in csv.DictReader(fin, delimiter="\t") if r["kind"] == "job"]
             self.assertIn("RUNNING", {r["status"] for r in mid_jobs})
+
+    def test_euler_legacy_reference_id_and_agc3_pansn_seqfile(self) -> None:
+        manifest_spec = importlib.util.spec_from_file_location("bpc_manifest_test", str(SCRIPTS_DIR / "manifest.py"))
+        assert manifest_spec is not None and manifest_spec.loader is not None
+        manifest_mod = importlib.util.module_from_spec(manifest_spec)
+        sys.modules["bpc_manifest_test"] = manifest_mod
+        manifest_spec.loader.exec_module(manifest_mod)
+
+        def _extract_section(text: str, start_marker: str, end_marker: str) -> str:
+            s_idx = text.index(start_marker)
+            e_idx = text.index(end_marker, s_idx)
+            return text[s_idx:e_idx]
+
+        snake_text = (REPO_ROOT / "Snakefile").read_text(encoding="utf-8")
+        qc_text = (REPO_ROOT / "snakepit" / "QC_assemblies.smk").read_text(encoding="utf-8")
+        pangenome_text = (REPO_ROOT / "snakepit" / "pangenome.smk").read_text(encoding="utf-8")
+        cactus_text = (REPO_ROOT / "snakepit" / "cactus.smk").read_text(encoding="utf-8")
+
+        # Verify no eager parse-time config["references"][REFERENCE_ID] remains in QC/pangenome rules.
+        self.assertNotIn('config["references"][REFERENCE_ID]', qc_text)
+        self.assertNotIn('config["references"][REFERENCE_ID]', pangenome_text)
+        self.assertIn("resolve_reference_fasta(", qc_text)
+        self.assertIn("LINEAR_REFERENCE_ID", qc_text)
+        self.assertIn("LINEAR_REFERENCE_ID", pangenome_text)
+        self.assertIn("ancient(", cactus_text)
+
+        helpers_src = _extract_section(snake_text, "_configured_asm_dir =", "graph_choices =")
+        cactus_helpers_src = _extract_section(cactus_text, "import gzip", "rule cactus_make_seqfile:")
+        all_chroms = list(manifest_mod.DEFAULT_CHROMOSOMES)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            meta = t / "BPC_metadata.csv"
+            meta.write_text(
+                "Animal ID,Haplotype,Sex,Species,Reference annotation,QC Fail,Graphs\n"
+                "85D7A68E,0,F,Bos taurus,Y,,All;Bovinae;Bovina\n"
+                "AAAA0000,1,M,Bos taurus,,,All;Bovinae;Bovina\n"
+                "BBBB1111,2,M,Bubalus bubalis,,,All;Bovinae\n"
+                "FAIL9999,1,F,Bos taurus,,Y,All;Bovinae;Bovina\n",
+                encoding="utf-8",
+            )
+            agc3 = t / "agc_3"
+            agc3.mkdir()
+
+            def _write_gz(path: Path, body: str) -> None:
+                with gzip.open(path, "wt", encoding="utf-8") as fout:
+                    fout.write(body)
+
+            _write_gz(
+                agc3 / "85D7A68E_0.fa.gz",
+                ">85D7A68E#0#1:1-4\nACGT\n"
+                ">85D7A68E#0#X:1-4\nTGCA\n"
+                ">85D7A68E#0#unplaced_1:1-4\nGGGG\n"
+                ">85D7A68E#0#scafA:1-2\nAA\n"
+                ">85D7A68E#0#scafA:3-4\nTT\n",
+            )
+            _write_gz(agc3 / "AAAA0000_1.fa.gz", ">AAAA0000#1#1:1-4\nACGT\n")
+            _write_gz(agc3 / "BBBB1111_2.fa.gz", ">BBBB1111#2#1:1-4\nACGT\n")
+            _write_gz(agc3 / "FAIL9999_1.fa.gz", ">FAIL9999#1#1:1-4\nACGT\n")
+
+            config = {
+                "metadata": str(meta),
+                "reference_ID": "85D7A68E.0",
+                "references": {"ARS_UCD2.0": "/data/ARS.fa"},
+                "assemblies_dir": "data/assemblies",
+            }
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(t)
+                ns: dict[str, object] = {
+                    "Path": Path,
+                    "re": re,
+                    "config": config,
+                    "REFERENCE_ID": config["reference_ID"],
+                    "ALL_CHROMOSOME": all_chroms,
+                    "_bpc_manifest": manifest_mod,
+                    "pl": type("FakePL", (), {"DataFrame": staticmethod(lambda rows: rows)})(),
+                    "ancient": lambda p: f"ANCIENT:{p}",
+                }
+                exec(compile(helpers_src, "Snakefile_helpers", "exec"), ns)
+                self.assertEqual(ns["ASSEMBLIES_DIR"], Path("agc_3"))
+                self.assertEqual(ns["LINEAR_REFERENCE_ID"], "ARS_UCD2.0")
+                self.assertEqual(ns["resolve_reference_fasta"]("ARS_UCD2.0"), "/data/ARS.fa")
+                self.assertEqual(Path(ns["resolve_reference_fasta"]("85D7A68E.0")), Path("agc_3/85D7A68E_0.fa.gz"))
+
+                def _det_samples(wc):
+                    return manifest_mod.resolve_graph_samples(ns["manifest_list"], wc.graph, config)
+
+                ns["determine_pangenome_samples"] = _det_samples
+                exec(compile(cactus_helpers_src, "cactus_helpers", "exec"), ns)
+
+                wc = type("WC", (), {"graph": "Bovina"})()
+                sample_inputs = ns["_cactus_sample_inputs"](wc)
+                self.assertEqual(sample_inputs, ["ANCIENT:agc_3/85D7A68E_0.fa.gz", "ANCIENT:agc_3/AAAA0000_1.fa.gz"])
+                self.assertEqual(ns["_cactus_ref_seq_name"](), "85D7A68E#0")
+
+                # Subtest 1: :start-end headers trigger sanitized reference copy preserving split unplaced uniqueness.
+                out_dir = t / "analyses" / "cactus" / "Bovina"
+                ref_copy = out_dir / "reference.85D7A68E_0.fa.gz"
+                prepared = ns["_prepare_cactus_reference_fasta"](agc3 / "85D7A68E_0.fa.gz", ref_copy, set(all_chroms))
+                self.assertEqual(prepared, ref_copy.resolve())
+                with gzip.open(ref_copy, "rt", encoding="utf-8") as fin:
+                    headers = [ln.strip() for ln in fin if ln.startswith(">")]
+                self.assertEqual(
+                    headers,
+                    [
+                        ">85D7A68E#0#1",
+                        ">85D7A68E#0#X",
+                        ">85D7A68E#0#unplaced_1",
+                        ">85D7A68E#0#scafA:1-2",
+                        ">85D7A68E#0#scafA:3-4",
+                    ],
+                )
+
+                # Subtest 2: clean headers return original agc_3 path without creating a copy.
+                clean_ref = agc3 / "clean_85D7A68E_0.fa.gz"
+                _write_gz(clean_ref, ">85D7A68E#0#1\nACGT\n>85D7A68E#0#X\nTGCA\n")
+                clean_out = out_dir / "reference.clean.fa.gz"
+                prepared_clean = ns["_prepare_cactus_reference_fasta"](clean_ref, clean_out, set(all_chroms))
+                self.assertEqual(prepared_clean, clean_ref.resolve())
+                self.assertFalse(clean_out.exists())
+
+                # Verify rule cactus_make_seqfile emits 85D7A68E#0 once first, then AAAA0000#1 only.
+                seq_rows = [f"{ns['_cactus_ref_seq_name']()}\t{prepared}"]
+                ref_rec = ns["resolve_reference_record"]()
+                for s in _det_samples(wc):
+                    rec = ns["manifest_records"][s]
+                    if ref_rec is not None and rec.sample == ref_rec.sample:
+                        continue
+                    seq_rows.append(f"{rec.animal_id}#{rec.haplotype}\t{ns['resolve_assembly_fasta'](rec.sample).resolve()}")
+                self.assertEqual(
+                    [r.split("\t")[0] for r in seq_rows],
+                    ["85D7A68E#0", "AAAA0000#1"],
+                )
+            finally:
+                os.chdir(old_cwd)
 
 
 if __name__ == "__main__":

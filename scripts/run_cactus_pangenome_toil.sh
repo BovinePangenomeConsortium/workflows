@@ -13,9 +13,13 @@ if [[ ! -f "${SCRIPT_DIR}/cactus_benchmark_report.py" && -n "${SLURM_SUBMIT_DIR:
 GRAPH="Bovina"; if [[ $# -gt 0 && "$1" != -* ]]; then GRAPH="$1"; shift; fi
 OUT_DIR="${OUT_DIR:-analyses/cactus/${GRAPH}}"
 SEQFILE="${SEQFILE:-${OUT_DIR}/seqfile.tsv}"
+if [[ -z "${REFERENCE:-}" && -f "${SEQFILE}" ]]; then
+  REFERENCE="$(awk 'NF>=2 && $1 !~ /^#/ && $1 !~ /^\(/ {sub(/^\*/, "", $1); print $1; exit}' "${SEQFILE}")"
+fi
 REFERENCE="${REFERENCE:-ARS_UCD2.0}"
 REF_CONTIGS="${REF_CONTIGS:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 X Y MT}"
 MINIGRAPH_DIV="${MINIGRAPH_DIV:-0.10}"
+MG_CORES="${MG_CORES:-16}"; CONS_CORES="${CONS_CORES:-32}"; INDEX_CORES="${INDEX_CORES:-32}"; MAP_CORES="${MAP_CORES:-}"
 CACTUS_VENV="${CACTUS_VENV:-}"; CACTUS_ROOT="${CACTUS_ROOT:-}"; BASE_XML="${BASE_XML:-}"
 MAX_LOG_BYTES="${MAX_LOG_BYTES:-50000000}"; WRITE_ALL_LOGS="${WRITE_ALL_LOGS:-1}"; DRY_RUN="${DRY_RUN:-0}"
 export CACTUS_LOG_MEMORY="${CACTUS_LOG_MEMORY:-1}"
@@ -131,6 +135,12 @@ if [[ "${BATCH_SYSTEM}" == "slurm" && "${SLURM_MEM_PER_CPU:-1}" -eq 1 && " $* " 
 fi
 if [[ "${BINARIES_MODE}" == "singularity" && -n "${CACTUS_IMAGE:-}" && -f "${CACTUS_IMAGE}" ]] && { ! command -v cactus-pangenome >/dev/null 2>&1 || cactus-pangenome --help 2>&1 | grep -q -- '--containerImage'; }; then
   CMD+=(--containerImage "${CACTUS_IMAGE}")
+fi
+if [[ "${BATCH_SYSTEM}" != "single_machine" && "${BATCH_SYSTEM}" != "singleMachine" ]]; then
+  if [[ " $* " != *" --mgCores "* && " $* " != *" --mgCores="* ]]; then CMD+=(--mgCores "${MG_CORES}"); fi
+  if [[ " $* " != *" --consCores "* && " $* " != *" --consCores="* ]]; then CMD+=(--consCores "${CONS_CORES}"); fi
+  if [[ " $* " != *" --indexCores "* && " $* " != *" --indexCores="* ]]; then CMD+=(--indexCores "${INDEX_CORES}"); fi
+  if [[ -n "${MAP_CORES}" && " $* " != *" --mapCores "* && " $* " != *" --mapCores="* ]]; then CMD+=(--mapCores "${MAP_CORES}"); fi
 fi
 if [[ -e "${JOBSTORE}/rootJobStoreID" ]]; then CMD+=(--restart); fi
 if [[ $# -gt 0 ]]; then CMD+=("$@"); fi

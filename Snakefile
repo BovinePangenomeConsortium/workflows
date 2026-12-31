@@ -19,13 +19,103 @@ REFERENCE_ID = config.get(
 )
 RAW_ASSEMBLIES_DIR = Path(config.get("raw_assemblies_dir", "data/raw_assemblies"))
 STAGED_ASSEMBLIES_DIR = Path(config.get("staged_assemblies_dir", "data/staged_assemblies"))
-ASSEMBLIES_DIR = Path(config.get("assemblies_dir", "data/assemblies"))
+_configured_asm_dir = config.get("assemblies_dir")
+if _configured_asm_dir and (
+    _configured_asm_dir != "data/assemblies"
+    or Path("data/assemblies").exists()
+    or not Path("agc_3").is_dir()
+):
+    ASSEMBLIES_DIR = Path(_configured_asm_dir)
+elif not Path("data/assemblies").exists() and Path("agc_3").is_dir():
+    ASSEMBLIES_DIR = Path("agc_3")
+else:
+    ASSEMBLIES_DIR = Path(_configured_asm_dir or "data/assemblies")
 
 manifest_list = _bpc_manifest.load_manifest(config["metadata"], config=config)
 manifest_records = {r.sample: r for r in manifest_list}
 metadata = pl.DataFrame([r.to_metadata_row() for r in manifest_list])
 
+
+def _resolve_linear_reference_id():
+    refs = config.get("references") or {}
+    for cand in (REFERENCE_ID, str(REFERENCE_ID).replace(".", "_"), "ARS_UCD2.0"):
+        if cand in refs and str(refs[cand]).strip():
+            return cand
+    for k, v in refs.items():
+        if str(v).strip():
+            return k
+    return REFERENCE_ID
+
+
+LINEAR_REFERENCE_ID = _resolve_linear_reference_id()
+
+
+def resolve_assembly_fasta(sample):
+    candidates = [ASSEMBLIES_DIR / f"{sample}.fa.gz"]
+    rec = manifest_records.get(sample)
+    if rec is not None:
+        candidates.append(ASSEMBLIES_DIR / f"{rec.animal_id}.{rec.haplotype}.fa.gz")
+    candidates.extend([
+        ASSEMBLIES_DIR / f"{sample}.fa",
+        ASSEMBLIES_DIR / f"{sample}.fasta.gz",
+    ])
+    if rec is not None:
+        candidates.append(ASSEMBLIES_DIR / f"{rec.animal_id}.{rec.haplotype}.fa")
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return ASSEMBLIES_DIR / f"{sample}.fa.gz"
+
+
+def resolve_reference_record(ref_id=None):
+    rid = str(ref_id or REFERENCE_ID).strip()
+    for cand in (rid, rid.replace(".", "_"), rid.replace("#", "_"), f"{rid}_0"):
+        if cand in manifest_records:
+            return manifest_records[cand]
+    stem = re.split(r"[.#]", rid, maxsplit=1)[0]
+    if stem and f"{stem}_0" in manifest_records:
+        return manifest_records[f"{stem}_0"]
+    alias_candidates = [config.get("cactus_ref_sample")]
+    cactus_cfg = config.get("cactus")
+    if isinstance(cactus_cfg, dict):
+        alias_candidates.append(cactus_cfg.get("ref_sample"))
+    peptides_cfg = config.get("peptides") or {}
+    if isinstance(peptides_cfg, dict):
+        for suffix in ("_Ensembl", "_RefSeq"):
+            entry = peptides_cfg.get(f"{rid}{suffix}")
+            if isinstance(entry, dict):
+                alias_candidates.append(entry.get("self_sample"))
+    for raw_alias in alias_candidates:
+        alias = str(raw_alias or "").strip()
+        if not alias:
+            continue
+        for cand in (alias, alias.replace(".", "_")):
+            if cand in manifest_records:
+                return manifest_records[cand]
+    return None
+
+
+def resolve_reference_fasta(ref_key=None):
+    refs = config.get("references") or {}
+    key = str(ref_key or LINEAR_REFERENCE_ID).strip()
+    lookup_keys = [key, key.replace(".", "_")]
+    if ref_key is None:
+        lookup_keys.append("ARS_UCD2.0")
+    for k in lookup_keys:
+        if k in refs and str(refs[k]).strip():
+            return str(refs[k])
+    if ref_key is None:
+        for v in refs.values():
+            if str(v).strip():
+                return str(v)
+    rec = resolve_reference_record(key)
+    if rec is not None:
+        return str(resolve_assembly_fasta(rec.sample))
+    raise KeyError(f"Reference {key!r} not found in config['references'] or manifest")
+
+
 graph_choices = _bpc_manifest.resolve_graph_choices(manifest_list, config)
+_ref_constraint_keys = list(config.get("references", {}).keys()) or [LINEAR_REFERENCE_ID]
 
 
 wildcard_constraints:
@@ -33,7 +123,7 @@ wildcard_constraints:
     graph="|".join(graph_choices),
     chromosome="|".join(ALL_CHROMOSOME),
     L=r"\d+",
-    reference="|".join(config.get("references", [])),
+    reference="|".join(re.escape(str(k)) for k in _ref_constraint_keys if str(k)),
     peptides="|".join(
         list(config.get("peptides", {}).keys())
         + list(config.get("panproteomes", {}).keys())
@@ -51,7 +141,7 @@ ANNOTATED_GENOMES = [
 
 alignment_metadata = (
     pl.read_csv(config["alignment_metadata"], infer_schema_length=10000)
-    if "alignment_metadata" in config
+    if config.get("alignment_metadata") and Path(config["alignment_metadata"]).exists()
     else pl.DataFrame()
 )
 

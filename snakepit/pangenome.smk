@@ -17,7 +17,7 @@ seqtk cutN -n {params.min_gap} {input.fasta} > {output.fasta}
 
 def _ragtag_inputs(wildcards):
     rec = manifest_records[wildcards.sample]
-    ref_path = config["references"][wildcards.reference]
+    ref_path = resolve_reference_fasta(wildcards.reference)
     ref_fai = f"{ref_path}.fai"
     if rec.format_mode in ("ragtag_preserve", "already_placed", "intact"):
         return {
@@ -95,7 +95,7 @@ def _pansn_renaming_inputs(wildcards):
             "fai": rules.stage_assembly.output["fasta"][1],
             "agp": expand(
                 rules.ragtag_scaffold.output["agp"],
-                reference=REFERENCE_ID,
+                reference=LINEAR_REFERENCE_ID,
                 allow_missing=True,
             )[0],
         }
@@ -103,7 +103,7 @@ def _pansn_renaming_inputs(wildcards):
         "fasta": rules.cut_assemblies_at_gaps.output["fasta"],
         "agp": expand(
             rules.ragtag_scaffold.output["agp"],
-            reference=REFERENCE_ID,
+            reference=LINEAR_REFERENCE_ID,
             allow_missing=True,
         )[0],
     }
