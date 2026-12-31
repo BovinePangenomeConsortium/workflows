@@ -91,7 +91,7 @@ fi
 
 if [[ "${BATCH_SYSTEM}" == "slurm" ]]; then
   TOIL_ARGS="${TOIL_SLURM_ARGS:-}"
-  if [[ ! "${TOIL_ARGS}" =~ (^|[[:space:]])(-t|--time)([[:space:]=]|$) ]]; then TOIL_ARGS="${TOIL_ARGS:+${TOIL_ARGS} }-t ${SLURM_TIME_MIN:-2880}"; fi
+  if [[ -n "${SLURM_TIME_MIN:-}" && ! "${TOIL_ARGS}" =~ (^|[[:space:]])(-t|--time)([[:space:]=]|$) ]]; then TOIL_ARGS="${TOIL_ARGS:+${TOIL_ARGS} }-t ${SLURM_TIME_MIN}"; fi
   export TOIL_SLURM_ARGS="${TOIL_ARGS}"
 fi
 
@@ -145,16 +145,16 @@ if command -v cactus-pangenome >/dev/null 2>&1; then
   HELP_TEXT="$(cactus-pangenome --help 2>&1 || true)"
 fi
 if [[ "${WRITE_ALL_LOGS}" -eq 1 ]]; then
-  if [[ -n "${HELP_TEXT}" ]] && printf '%s\n' "${HELP_TEXT}" | grep -Eq '^[[:space:]]*--writeLogsFromAllJobs([[:space:]]+[A-Z{]|=)'; then
+  if [[ "${HELP_TEXT}" == *"--writeLogsFromAllJobs BOOL"* || "${HELP_TEXT}" == *"--writeLogsFromAllJobs="* ]]; then
     CMD+=(--writeLogsFromAllJobs True)
-  elif [[ -z "${HELP_TEXT}" ]] || printf '%s\n' "${HELP_TEXT}" | grep -q -- '--writeLogsFromAllJobs'; then
+  elif [[ -z "${HELP_TEXT}" || "${HELP_TEXT}" == *"--writeLogsFromAllJobs"* ]]; then
     CMD+=(--writeLogsFromAllJobs)
   fi
 fi
-if [[ "${BATCH_SYSTEM}" == "slurm" && "${SLURM_MEM_PER_CPU:-1}" -eq 1 && " $* " != *" --slurmMemPerCpu "* ]] && { [[ -z "${HELP_TEXT}" ]] || printf '%s\n' "${HELP_TEXT}" | grep -q -- '--slurmMemPerCpu'; }; then
+if [[ "${BATCH_SYSTEM}" == "slurm" && "${SLURM_MEM_PER_CPU:-1}" -eq 1 && " $* " != *" --slurmMemPerCpu "* ]] && [[ -z "${HELP_TEXT}" || "${HELP_TEXT}" == *"--slurmMemPerCpu"* ]]; then
   CMD+=(--slurmMemPerCpu)
 fi
-if [[ "${BINARIES_MODE}" == "singularity" && -n "${CACTUS_IMAGE:-}" && -f "${CACTUS_IMAGE}" ]] && { [[ -z "${HELP_TEXT}" ]] || printf '%s\n' "${HELP_TEXT}" | grep -q -- '--containerImage'; }; then
+if [[ "${BINARIES_MODE}" == "singularity" && -n "${CACTUS_IMAGE:-}" && -f "${CACTUS_IMAGE}" ]] && [[ -z "${HELP_TEXT}" || "${HELP_TEXT}" == *"--containerImage"* ]]; then
   CMD+=(--containerImage "${CACTUS_IMAGE}")
 fi
 if [[ "${BATCH_SYSTEM}" != "single_machine" && "${BATCH_SYSTEM}" != "singleMachine" ]]; then

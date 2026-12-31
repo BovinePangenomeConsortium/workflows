@@ -67,7 +67,8 @@ class MinimalCactusTests(unittest.TestCase):
                 ["bash", str(launcher), "Bovina", "--consCores", "32"],
                 env=env, capture_output=True, text=True, check=True,
             )
-            self.assertIn("TOIL_SLURM_ARGS=-A myacct -p long -t 2880", res.stdout)
+            self.assertIn("TOIL_SLURM_ARGS=-A myacct -p long\n", res.stdout)
+            self.assertNotIn("-t 2880", res.stdout)
             self.assertIn("CACTUS_LOG_MEMORY=1", res.stdout)
             self.assertIn(f"PATH={cactus_root / 'bin'}:", res.stdout)
             self.assertIn("--binariesMode local", res.stdout)
@@ -91,24 +92,37 @@ class MinimalCactusTests(unittest.TestCase):
                 res_js = subprocess.run(["bash", str(launcher), "Bovina"], env=no_js_env, capture_output=True, text=True, check=True)
                 self.assertIn(f"cactus-pangenome {out_dir / 'jobstore'} ", res_js.stdout)
 
-            with self.subTest(toil9_bool_write_logs="explicit_true"):
+            with self.subTest(toil9_bool_write_logs="explicit_true_large_help"):
                 mock_bin = t / "mock_help_bin"
                 mock_bin.mkdir()
                 stub = mock_bin / "cactus-pangenome"
+                padding = ("x" * 90 + "\n") * 950  # >85 KB to catch SIGPIPE under pipefail
                 stub.write_text(
                     "#!/usr/bin/env bash\n"
                     "cat <<'EOF'\n"
                     "  --writeLogsFromAllJobs BOOL\n"
                     "  --slurmMemPerCpu\n"
                     "  --containerImage CONTAINERIMAGE\n"
+                    f"{padding}"
                     "EOF\n",
                     encoding="utf-8",
                 )
                 stub.chmod(0o755)
-                help_env = {**env, "PATH": f"{mock_bin}:{env['PATH']}"}
+                sif_help = t / "help_cactus.sif"
+                sif_help.write_text("", encoding="utf-8")
+                help_env = {**env, "PATH": f"{mock_bin}:{env['PATH']}", "CACTUS_IMAGE": str(sif_help)}
                 res_h = subprocess.run(["bash", str(launcher), "Bovina"], env=help_env, capture_output=True, text=True, check=True)
                 self.assertIn("--writeLogsFromAllJobs True", res_h.stdout)
                 self.assertIn("--slurmMemPerCpu", res_h.stdout)
+                self.assertIn(f"--containerImage {sif_help}", res_h.stdout)
+
+            with self.subTest(slurm_time_min="opt_in"):
+                res_t = subprocess.run(
+                    ["bash", str(launcher), "Bovina"],
+                    env={**env, "SLURM_TIME_MIN": "2880"},
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertIn("TOIL_SLURM_ARGS=-A myacct -p long -t 2880\n", res_t.stdout)
 
             with self.subTest(auto_ref_and_default_cores="from_seqfile"):
                 seqfile_hex = t / "seqfile_hex.tsv"
@@ -144,7 +158,7 @@ class MinimalCactusTests(unittest.TestCase):
                 with self.subTest(existing=existing):
                     res2 = subprocess.run(
                         ["bash", str(launcher), "Bovina"],
-                        env={**env, "TOIL_SLURM_ARGS": existing},
+                        env={**env, "TOIL_SLURM_ARGS": existing, "SLURM_TIME_MIN": "2880"},
                         capture_output=True, text=True, check=True,
                     )
                     self.assertIn(f"TOIL_SLURM_ARGS={existing}\n", res2.stdout)
