@@ -19,12 +19,16 @@ HOT_COLS = (
 )
 TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)")
 ISSUED_RE = re.compile(
-    r"Issued job\s+['\"]?([^'\"\s]+)['\"]?(?:\s+(\S+))?(?:\s+v\d+)?\s+with job batch system ID:\s*(\S+)"
-    r"(?:.*?memory:\s*([\d.]+\s*[KMGT]?i?B?))?(?:.*?cores:\s*([\d.]+))?",
+    r"Issued job\s+['\"]?(?P<name>[^'\"\s]+)['\"]?(?:\s+(?P<inst>\S+))?(?:\s+(?P<ver>v\d+))?\s+with job batch system ID:\s*(?P<batch>\S+)"
+    r"(?:.*?memory:\s*(?P<mem>[\d.]+\s*[KMGT]?i?B?))?(?:.*?cores:\s*(?P<cores>[\d.]+))?",
     re.I,
 )
 QUEUED_RE = re.compile(
     r"Job\s+['\"]?([^'\"\s]+)['\"]?\s+with batch system ID:?\s*(\S+)\s+queued as job\s+(\S+)",
+    re.I,
+)
+FAILED_ATTEMPT_RE = re.compile(
+    r"(?:Job failed with exit value\s+\S+:|indicating failure:|Due to failure we are reducing the remaining try count of job)\s+['\"]?(?P<name>[^'\"\s]+)['\"]?(?:\s+(?P<inst>\S+))?(?:\s+(?P<ver>v\d+))?",
     re.I,
 )
 ENDED_RE = re.compile(r"(Job ended:?|Completely failed job)\s+['\"]?([^'\"\s]+)['\"]?(?:\s+(\S+))?", re.I)
@@ -102,7 +106,7 @@ def classify(name: str) -> str:
     if any(k in low for k in ("minigraph_map", "minigraph_workflow", "make_minigraph_fasta", "gfatools", "paf_filter", "filter_paf", "filter-paf", "gaffilter", "gaf2paf", "mzgaf2paf", "unalign", "extract_sv")) or ("graphmap" in low and "split" not in low and "join" not in low): return "03_graphmap"
     if any(k in low for k in ("minigraph_construct", "export_minigraph", "sv_gfa", "last_train", "last-train", "mash")) or ("minigraph" in low and not any(k in low for k in ("map", "split", "join", "fasta"))): return "02_minigraph"
     if any(k in low for k in ("consolidated", "cactus_cons", "make_batch_align", "cactus_align", "blast", "caf", "abpoa", "minipoa", "poa", "bar", "hal2vg", "hal_merge", "halappend", "hal2fasta", "cactus2hal", "kegalign", "lastz", "fastga")): return "05_cactus_align"
-    if any(k in low for k in ("graphmap_join", "vg_join", "join_vg", "clip", "vg_filter", "gfaffix", "unchop", "gbwt", "giraffe", "minimizer", "haplo", "gbz", "zip", "index", "dist", "vcf", "bcftools", "tabix", "snarl", "deconstruct", "vg_", "pgrealign", "centrolign", "odgi", "panacus", "combine_chrom")): return "06_graphmap_join"
+    if any(k in low for k in ("graphmap_join", "vg_join", "join_vg", "clip", "vg_filter", "gfaffix", "unchop", "gbwt", "giraffe", "minimizer", "haplo", "gbz", "vg_zip", "index", "dist", "vcf", "bcftools", "tabix", "snarl", "deconstruct", "vg_", "pgrealign", "centrolign", "odgi", "panacus", "combine_chrom")): return "06_graphmap_join"
     return "07_other"
 
 
@@ -241,13 +245,52 @@ def _clean_id(raw: str) -> str:
     return raw.strip().strip(",;:'\"")
 
 
+def _compute_bounds(jobs: list[dict[str, Any]], cmds: list[dict[str, Any]]) -> dict[str, list[float]]:
+    bounds: dict[str, list[float]] = {}
+
+    def mark(stage: str, ts: float | None) -> None:
+        if ts is not None and stage != "07_other":
+            bounds[stage] = [min(bounds[stage][0], ts), max(bounds[stage][1], ts)] if stage in bounds else [ts, ts]
+
+    for j in jobs:
+        st = j["stage"]
+        if st == "07_other": continue
+        s_ts = j.get("start_ts")
+        if s_ts is not None:
+            mark(st, s_ts)
+            e_ts = j.get("end_ts")
+            if e_ts is not None: mark(st, e_ts)
+            elif j["wall_sec"] > 0: mark(st, s_ts + j["wall_sec"])
+    for c in cmds:
+        st = c["stage"]
+        ts = c.get("ts")
+        if st == "07_other" or ts is None: continue
+        mark(st, ts)
+        if c["status"] == "COMPLETED" and c["wall_sec"] > 0:
+            mark(st, ts - c["wall_sec"])
+    return bounds
+
+
+def _link_cmds_to_jobs(cmds: list[dict[str, Any]], jobs: list[dict[str, Any]]) -> None:
+    slurm_to_job = {j["slurm_job_id"]: j for j in jobs if j.get("slurm_job_id")}
+    for c in cmds:
+        sid = c.get("slurm_job_id")
+        if sid and sid in slurm_to_job:
+            j = slurm_to_job[sid]
+            if j["req_cores"] > 0: c["req_cores"] = j["req_cores"]
+            if j["req_mem_gb"] > 0: c["req_mem_gb"] = j["req_mem_gb"]
+            if c["peak_mem_gb"] > j["peak_mem_gb"]: j["peak_mem_gb"] = c["peak_mem_gb"]
+            if (c["stage"] == "07_other" or c["name"].lower() in STREAM_HELPERS) and j["stage"] != "07_other":
+                c["stage"] = j["stage"]
+
+
 def parse_log_files(
     log_path: Path | None, leader_err_path: Path | None = None
-) -> tuple[dict[str, list[float]], float | None, float | None, list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[float | None, float | None, list[dict[str, Any]], list[dict[str, Any]]]:
     default_tz = detect_default_tz(leader_err_path, log_path)
-    bounds: dict[str, list[float]] = {}; all_lo = all_hi = None
+    all_lo = all_hi = None
     jobs: list[dict[str, Any]] = []; cmds: list[dict[str, Any]] = []
-    by_instance: dict[str, dict[str, Any]] = {}
+    active_by_instance: dict[str, dict[str, Any]] = {}
     batch_to_job: dict[str, dict[str, Any]] = {}
     slurm_to_job: dict[str, dict[str, Any]] = {}
 
@@ -257,42 +300,55 @@ def parse_log_files(
         all_lo = ts if all_lo is None else min(all_lo, ts)
         all_hi = ts if all_hi is None else max(all_hi, ts)
 
-    def mark(stage: str, ts: float | None) -> None:
-        if ts is not None and stage != "07_other":
-            bounds[stage] = [min(bounds[stage][0], ts), max(bounds[stage][1], ts)] if stage in bounds else [ts, ts]
-
     def process_file(path: Path | None, parse_cmds: bool) -> None:
         if not path or not path.exists(): return
         last_ts: float | None = None
+        file_active_by_instance: dict[str, dict[str, Any]] = {}
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             ts = parse_ts(line, default_tz)
             if ts is not None:
                 last_ts = ts; touch_all(ts)
             eff_ts = ts if ts is not None else last_ts
             if (m := ISSUED_RE.search(line)):
-                jname = m.group(1)
-                inst_id = m.group(2) if m.group(2) and ("/" in m.group(2) or m.group(2).startswith("kind-")) else ""
-                batch_id = _clean_id(m.group(3))
-                req_mem = mem_str_gb(m.group(4))
-                req_cores = float(m.group(5)) if m.group(5) else 0.0
-                rec = (by_instance.get(inst_id) if inst_id else None) or batch_to_job.get(batch_id)
+                jname = m.group("name")
+                raw_inst = m.group("inst") or ""
+                ver = m.group("ver") or ""
+                if raw_inst and not ("/" in raw_inst or raw_inst.startswith("kind-")):
+                    if re.match(r"^v\d+$", raw_inst) and not ver: ver = raw_inst
+                    inst_id = ""
+                else:
+                    inst_id = raw_inst
+                batch_id = _clean_id(m.group("batch"))
+                req_mem = mem_str_gb(m.group("mem"))
+                req_cores = float(m.group("cores")) if m.group("cores") else 0.0
+                detail = f"{inst_id} {ver}".strip() if (inst_id and ver) else (inst_id or jname)
+                # Deduplicate across log files strictly by batch_id so every retry attempt stays separate.
+                rec = batch_to_job.get(batch_id)
                 if rec is None:
+                    if inst_id and inst_id in active_by_instance:
+                        prev = active_by_instance[inst_id]
+                        if prev["status"] == "RUNNING":
+                            prev["status"] = "FAILED"
+                            if eff_ts is not None and prev["end_ts"] is None: prev["end_ts"] = eff_ts
+                            if prev["start_ts"] is not None and prev["end_ts"] is not None:
+                                prev["wall_sec"] = max(prev["wall_sec"], max(0.0, prev["end_ts"] - prev["start_ts"]))
                     rec = {
                         "kind": "job", "stage": classify(jname), "name": jname, "target": "",
                         "slurm_job_id": batch_id, "batch_id": batch_id, "status": "RUNNING",
                         "start_ts": eff_ts, "end_ts": None, "wall_sec": 0.0, "cpu_sec": 0.0, "wait_sec": 0.0,
                         "req_cores": req_cores, "req_mem_gb": req_mem, "peak_mem_gb": 0.0,
-                        "cgroup_rss_gb": 0.0, "detail": inst_id or jname,
+                        "cgroup_rss_gb": 0.0, "detail": detail,
                     }
                     jobs.append(rec)
+                    batch_to_job[batch_id] = rec
+                    if inst_id: active_by_instance[inst_id] = rec
                 else:
                     if rec["start_ts"] is None and eff_ts is not None: rec["start_ts"] = eff_ts
                     if req_cores > 0 and rec["req_cores"] == 0.0: rec["req_cores"] = req_cores
                     if req_mem > 0 and rec["req_mem_gb"] == 0.0: rec["req_mem_gb"] = req_mem
-                    if inst_id and rec["detail"] == jname: rec["detail"] = inst_id
-                if inst_id: by_instance[inst_id] = rec
-                batch_to_job[batch_id] = rec
-                mark(rec["stage"], eff_ts)
+                    if inst_id and rec["detail"] == jname: rec["detail"] = detail
+                    if inst_id and inst_id not in active_by_instance: active_by_instance[inst_id] = rec
+                if inst_id: file_active_by_instance[inst_id] = rec
             elif (m := QUEUED_RE.search(line)):
                 jname, batch_id, slurm_id = m.group(1), _clean_id(m.group(2)), _clean_id(m.group(3))
                 rec = batch_to_job.get(batch_id) or slurm_to_job.get(slurm_id)
@@ -309,56 +365,54 @@ def parse_log_files(
                 else:
                     rec["slurm_job_id"] = slurm_id
                 slurm_to_job[slurm_id] = rec
-                mark(rec["stage"], eff_ts)
+            elif (m := FAILED_ATTEMPT_RE.search(line)):
+                jname, raw_inst = m.group("name"), m.group("inst") or ""
+                inst_id = raw_inst if raw_inst and ("/" in raw_inst or raw_inst.startswith("kind-")) else ""
+                rec = (file_active_by_instance.get(inst_id) or active_by_instance.get(inst_id)) if inst_id else None
+                if rec is None: rec = next((j for j in reversed(jobs) if j["status"] == "RUNNING" and j["name"] == jname), None)
+                if rec is not None:
+                    rec["status"] = "FAILED"
+                    if eff_ts is not None:
+                        if rec["end_ts"] is None or ts is not None: rec["end_ts"] = eff_ts
+                        if rec["start_ts"] is not None: rec["wall_sec"] = max(rec["wall_sec"], max(0.0, rec["end_ts"] - rec["start_ts"]))
             elif (m := ENDED_RE.search(line)):
                 jname, inst_id = m.group(2), m.group(3) or ""
-                rec = by_instance.get(inst_id) if inst_id else None
+                rec = (file_active_by_instance.get(inst_id) or active_by_instance.get(inst_id)) if inst_id else None
                 if rec is None: rec = next((j for j in reversed(jobs) if j["status"] == "RUNNING" and j["name"] == jname), None)
                 if rec is not None:
                     rec["status"] = "FAILED" if "fail" in m.group(1).lower() else "COMPLETED"
                     if eff_ts is not None:
-                        if rec["end_ts"] is None or (ts is not None): rec["end_ts"] = eff_ts
+                        if rec["end_ts"] is None or ts is not None: rec["end_ts"] = eff_ts
                         if rec["start_ts"] is not None: rec["wall_sec"] = max(rec["wall_sec"], max(0.0, rec["end_ts"] - rec["start_ts"]))
-                    mark(rec["stage"], eff_ts)
             elif parse_cmds and (m := RT_OK_RE.search(line)):
                 cmd_text = m.group(1)
                 tool, target = unwrap_cmd(cmd_text); kb = KB_MEM_RE.search(line)
                 tm = TMP_SLURM_RE.search(cmd_text)
                 peak = float(kb.group(1)) / 1024.0**2 if kb else mem_str_gb(m.group(3))
-                rec = {
+                cmds.append({
                     "kind": "cmd", "stage": classify_cmd(tool, cmd_text), "name": tool, "target": target,
                     "slurm_job_id": tm.group(1) if tm else "", "status": "COMPLETED", "wall_sec": dur_sec(m.group(2)),
-                    "req_cores": 0.0, "req_mem_gb": 0.0, "peak_mem_gb": peak, "cgroup_rss_gb": 0.0, "detail": cmd_text[:120],
-                }
-                cmds.append(rec); mark(rec["stage"], eff_ts)
+                    "req_cores": 0.0, "req_mem_gb": 0.0, "peak_mem_gb": peak, "cgroup_rss_gb": 0.0,
+                    "ts": eff_ts, "detail": cmd_text[:120],
+                })
             elif parse_cmds and (m := RT_FAIL_RE.search(line)):
                 cmd_text = m.group(1)
                 tool, target = unwrap_cmd(cmd_text); kb = KB_MEM_RE.search(line)
                 tm = TMP_SLURM_RE.search(cmd_text)
-                rec = {
+                cmds.append({
                     "kind": "cmd", "stage": classify_cmd(tool, cmd_text), "name": tool, "target": target,
                     "slurm_job_id": tm.group(1) if tm else "", "status": "FAILED", "wall_sec": 0.0,
                     "req_cores": 0.0, "req_mem_gb": 0.0, "peak_mem_gb": float(kb.group(1)) / 1024.0**2 if kb else 0.0,
-                    "cgroup_rss_gb": 0.0, "detail": f"exit={m.group(2)} {cmd_text[:100]}",
-                }
-                cmds.append(rec); mark(rec["stage"], eff_ts)
+                    "cgroup_rss_gb": 0.0, "ts": eff_ts, "detail": f"exit={m.group(2)} {cmd_text[:100]}",
+                })
             elif parse_cmds and (m := KB_MEM_RE.search(line)) and cmds and cmds[-1]["peak_mem_gb"] == 0.0:
                 cmds[-1]["peak_mem_gb"] = float(m.group(1)) / 1024.0**2
 
     # Parse leader_err first so exact ISO+TZ timestamps populate job records before cactus_pangenome.log is merged.
     process_file(leader_err_path, parse_cmds=(log_path is None or not log_path.exists()))
     process_file(log_path, parse_cmds=True)
-
-    # Link cmds <-> jobs via SLURM job ID extracted from Singularity /tmp.<SLURM_ID>. bind paths.
-    for c in cmds:
-        sid = c["slurm_job_id"]
-        if sid and sid in slurm_to_job:
-            j = slurm_to_job[sid]
-            if c["req_cores"] == 0.0 and j["req_cores"] > 0: c["req_cores"] = j["req_cores"]
-            if c["req_mem_gb"] == 0.0 and j["req_mem_gb"] > 0: c["req_mem_gb"] = j["req_mem_gb"]
-            if c["peak_mem_gb"] > j["peak_mem_gb"]: j["peak_mem_gb"] = c["peak_mem_gb"]
-            if c["stage"] == "07_other" and j["stage"] != "07_other": c["stage"] = j["stage"]
-    return bounds, all_lo, all_hi, jobs, cmds
+    _link_cmds_to_jobs(cmds, jobs)
+    return all_lo, all_hi, jobs, cmds
 
 
 def parse_sacct_text(text: str, known_slurm_ids: set[str], default_tz: timezone) -> dict[str, dict[str, Any]]:
@@ -451,7 +505,6 @@ def load_sacct(sacct_arg: str | None, known_slurm_ids: set[str], default_tz: tim
 
 def enrich_with_sacct(
     jobs: list[dict[str, Any]],
-    bounds: dict[str, list[float]],
     all_lo: float | None,
     all_hi: float | None,
     sacct_rows: dict[str, dict[str, Any]],
@@ -483,11 +536,9 @@ def enrich_with_sacct(
             rec["wait_sec"] = s["start_ts"] - s["submit_ts"]
         if s["start_ts"] is not None:
             end_ts = s["start_ts"] + s["elapsed_sec"]
+            rec["end_ts"] = end_ts if rec.get("end_ts") is None else max(rec["end_ts"], end_ts)
             all_lo = s["start_ts"] if all_lo is None else min(all_lo, s["start_ts"])
             all_hi = end_ts if all_hi is None else max(all_hi, end_ts)
-            st = rec["stage"]
-            if st != "07_other":
-                bounds[st] = [min(bounds[st][0], s["start_ts"]), max(bounds[st][1], end_ts)] if st in bounds else [s["start_ts"], end_ts]
     return all_lo, all_hi
 
 
@@ -500,19 +551,13 @@ def build_reports(
     sacct_out: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     default_tz = detect_default_tz(leader_err_path, log_path)
-    bounds, all_lo, all_hi, jobs, cmds = parse_log_files(log_path, leader_err_path)
+    all_lo, all_hi, jobs, cmds = parse_log_files(log_path, leader_err_path)
     known_slurm_ids = {j["slurm_job_id"] for j in jobs if j.get("slurm_job_id")} | {c["slurm_job_id"] for c in cmds if c.get("slurm_job_id")}
     sacct_rows = load_sacct(sacct_arg, known_slurm_ids, default_tz, sacct_out)
     if sacct_rows:
-        all_lo, all_hi = enrich_with_sacct(jobs, bounds, all_lo, all_hi, sacct_rows)
-        jobs_by_sid = {j["slurm_job_id"]: j for j in jobs if j.get("slurm_job_id")}
-        for c in cmds:
-            sid = c.get("slurm_job_id")
-            if sid and sid in jobs_by_sid:
-                j = jobs_by_sid[sid]
-                if j["req_cores"] > 0: c["req_cores"] = j["req_cores"]
-                if j["req_mem_gb"] > 0: c["req_mem_gb"] = j["req_mem_gb"]
-                if c["stage"] == "07_other" and j["stage"] != "07_other": c["stage"] = j["stage"]
+        all_lo, all_hi = enrich_with_sacct(jobs, all_lo, all_hi, sacct_rows)
+        _link_cmds_to_jobs(cmds, jobs)
+    bounds = _compute_bounds(jobs, cmds)
     spans = {k: max(0.0, hi - lo) for k, (lo, hi) in bounds.items()}
     log_total = max(0.0, all_hi - all_lo) if all_lo is not None and all_hi is not None else None
 
@@ -530,6 +575,14 @@ def build_reports(
         cmd_peak_name[c["name"]] = max(cmd_peak_name.get(c["name"], 0.0), c["peak_mem_gb"])
         cmd_peak_stage[c["stage"]] = max(cmd_peak_stage.get(c["stage"], 0.0), c["peak_mem_gb"])
 
+    def _completed_cpu_den(jlist: list[dict[str, Any]]) -> float:
+        cpu_jobs = [
+            j for j in jlist
+            if j["wall_sec"] > 0 and j["req_cores"] > 0
+            and (float(j.get("cpu_sec", 0.0)) > 0 or j.get("status") not in ("RUNNING", "PENDING"))
+        ]
+        return sum(j["wall_sec"] / 3600.0 * j["req_cores"] for j in cpu_jobs)
+
     tasks: list[dict[str, Any]] = []
     if entries:
         for name, info in entries.items():
@@ -537,16 +590,18 @@ def build_reports(
             req_c = max((j["req_cores"] for j in matched), default=0.0)
             req_m = max((j["req_mem_gb"] for j in matched), default=0.0)
             wh = float(info.get("total_time") or 0.0) / 3600.0
-            ch = float(info.get("total_clock") or 0.0) / 3600.0
-            if ch == 0.0 and matched: ch = sum(float(j.get("cpu_sec", 0.0)) for j in matched) / 3600.0
+            raw_ch = float(info.get("total_clock") or 0.0) / 3600.0
+            if raw_ch > 0.0:
+                ch = raw_ch; c_den = wh * req_c
+            else:
+                ch = sum(float(j.get("cpu_sec", 0.0)) for j in matched) / 3600.0 if matched else 0.0
+                c_den = _completed_cpu_den(matched)
             wait_h = float(info.get("total_wait") or 0.0) / 3600.0
             if wait_h == 0.0 and matched: wait_h = sum(float(j.get("wait_sec", 0.0)) for j in matched) / 3600.0
             job_peak = max((j["peak_mem_gb"] for j in matched), default=0.0)
             max_m = max(raw_mem_gb(float(info.get("max_memory") or 0.0)), cmd_peak_name.get(name, 0.0), job_peak)
             cg_max = max((float(j.get("cgroup_rss_gb", 0.0)) for j in matched), default=0.0)
             med_s, max_s = float(info.get("median_time") or 0.0), float(info.get("max_time") or 0.0)
-            c_den = sum(j["wall_sec"] / 3600.0 * j["req_cores"] for j in matched if j["wall_sec"] > 0 and j["req_cores"] > 0)
-            if c_den == 0.0: c_den = wh * req_c
             tasks.append({
                 "scope": "task", "stage": classify(name), "name": name, "n_jobs": int(round(float(info.get("total_number") or 0))),
                 "wall_sec": "", "wall_hm": "NA", "worker_hours": round(wh, 3), "cpu_hours": round(ch, 3),
@@ -557,6 +612,7 @@ def build_reports(
                 "median_job_sec": round(med_s, 1) if med_s else "", "max_job_sec": round(max_s, 1) if max_s else "",
                 "straggler_ratio": f"{max_s / med_s:.2f}" if med_s > 0 and max_s > 0 else "",
                 "cgroup_max_rss_gb": round(cg_max, 2) if cg_max > 0 else "",
+                "_cpu_den": c_den,
             })
     else:
         for name, jlist in jobs_by_name.items():
@@ -566,8 +622,7 @@ def build_reports(
             wait_h = sum(float(j.get("wait_sec", 0.0)) for j in jlist) / 3600.0
             req_c = max((j["req_cores"] for j in jlist), default=0.0)
             req_m = max((j["req_mem_gb"] for j in jlist), default=0.0)
-            c_den = sum(j["wall_sec"] / 3600.0 * j["req_cores"] for j in jlist if j["wall_sec"] > 0 and j["req_cores"] > 0)
-            if c_den == 0.0: c_den = wh * req_c
+            c_den = _completed_cpu_den(jlist)
             job_peaks = [j["peak_mem_gb"] for j in jlist if j["peak_mem_gb"] > 0]
             max_m = max([*job_peaks, cmd_peak_name.get(name, 0.0)], default=0.0)
             cg_max = max((float(j.get("cgroup_rss_gb", 0.0)) for j in jlist), default=0.0)
@@ -582,6 +637,7 @@ def build_reports(
                 "median_job_sec": round(med_s, 1) if med_s else "", "max_job_sec": round(max_s, 1) if max_s else "",
                 "straggler_ratio": f"{max_s / med_s:.2f}" if med_s > 0 and max_s > 0 else "",
                 "cgroup_max_rss_gb": round(cg_max, 2) if cg_max > 0 else "",
+                "_cpu_den": c_den,
             })
     tasks.sort(key=lambda r: (-float(r["worker_hours"]), str(r["name"])))
 
@@ -592,7 +648,7 @@ def build_reports(
         w = spans.get(st)
         wh = sum(float(t["worker_hours"]) for t in sub)
         ch = sum(float(t["cpu_hours"]) for t in sub)
-        c_den = sum(float(t["worker_hours"]) * float(t["req_cores"]) for t in sub if t["req_cores"])
+        c_den = sum(float(t["_cpu_den"]) for t in sub)
         req_c = max((float(t["req_cores"]) for t in sub if t["req_cores"]), default=0.0)
         req_m = max((float(t["req_mem_gb"]) for t in sub if t["req_mem_gb"]), default=0.0)
         max_m = max([*(float(t["max_mem_gb"]) for t in sub), cmd_peak_stage.get(st, 0.0)], default=0.0)
@@ -613,7 +669,10 @@ def build_reports(
     tot_w = wall_sec if wall_sec is not None else log_total
     tot_wh = float(jobs_agg.get("total_time") or 0.0) / 3600.0 if jobs_agg else sum(float(t["worker_hours"]) for t in tasks)
     tot_ch = float(jobs_agg.get("total_clock") or 0.0) / 3600.0 if jobs_agg else sum(float(t["cpu_hours"]) for t in tasks)
-    tot_den = sum(float(t["worker_hours"]) * float(t["req_cores"]) for t in tasks if t["req_cores"])
+    if jobs_agg and float(jobs_agg.get("total_clock") or 0.0) > 0:
+        tot_den = sum(float(t["worker_hours"]) * float(t["req_cores"]) for t in tasks if t["req_cores"])
+    else:
+        tot_den = sum(float(t["_cpu_den"]) for t in tasks)
     tot_rm = max((float(t["req_mem_gb"]) for t in tasks if t["req_mem_gb"]), default=0.0)
     tot_mm = max([*(float(t["max_mem_gb"]) for t in tasks), *cmd_peak_stage.values()], default=0.0)
     tot_cg = max((float(t["cgroup_max_rss_gb"]) for t in tasks if t["cgroup_max_rss_gb"]), default=0.0)

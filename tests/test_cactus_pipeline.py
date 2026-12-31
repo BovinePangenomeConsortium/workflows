@@ -489,7 +489,15 @@ class MinimalCactusTests(unittest.TestCase):
                 "[2026-12-31T15:30:01+0100] [I] toil.batchSystems.abstractGridEngineBatchSystem: Job make_minigraph_fasta with batch system ID 98 queued as job 27011585\n"
                 "[2026-12-31T15:39:00+0100] [I] toil.leader: Job ended: 'make_minigraph_fasta' kind-make_minigraph_fasta/instance-abc123 v1\n"
                 "[2026-12-31T15:31:00+0100] [I] toil.leader: Issued job 'minigraph_map_one' kind-minigraph_map_one/instance-fckq4k_f v1 with job batch system ID: 173 and disk: 41.2 Gi, memory: 209.2 Gi, cores: 6, accelerators: [], preemptible: False, walltime: 00-03:03:04\n"
-                "[2026-12-31T15:31:02+0100] [I] toil.batchSystems.abstractGridEngineBatchSystem: Job minigraph_map_one with batch system ID 173 queued as job 27011666\n",
+                "[2026-12-31T15:31:02+0100] [I] toil.batchSystems.abstractGridEngineBatchSystem: Job minigraph_map_one with batch system ID 173 queued as job 27011666\n"
+                "[2026-12-31T18:22:55+0100] [I] toil.leader: Job ended: 'minigraph_map_one' kind-minigraph_map_one/instance-fckq4k_f v1\n"
+                "[2026-12-31T15:31:05+0100] [I] toil.leader: Issued job 'minigraph_map_one' kind-minigraph_map_one/instance-72ubv8t5 v1 with job batch system ID: 174 and disk: 41.3 Gi, memory: 209.8 Gi, cores: 6, accelerators: [], preemptible: False, walltime: 00-03:03:04\n"
+                "[2026-12-31T15:31:06+0100] [I] toil.batchSystems.abstractGridEngineBatchSystem: Job minigraph_map_one with batch system ID 174 queued as job 27011669\n"
+                "[2026-12-31T18:35:13+0100] [W] toil.leader: Job failed with exit value 77: 'minigraph_map_one' kind-minigraph_map_one/instance-72ubv8t5 v1\n"
+                "[2026-12-31T18:35:13+0100] [W] toil.leader: The job seems to have left a log file, indicating failure: 'minigraph_map_one' kind-minigraph_map_one/instance-72ubv8t5 v2\n"
+                "[2026-12-31T18:35:13+0100] [W] toil.job: Due to failure we are reducing the remaining try count of job 'minigraph_map_one' kind-minigraph_map_one/instance-72ubv8t5 v2 with ID kind-minigraph_map_one/instance-72ubv8t5 to 5\n"
+                "[2026-12-31T18:35:15+0100] [I] toil.leader: Issued job 'minigraph_map_one' kind-minigraph_map_one/instance-72ubv8t5 v3 with job batch system ID: 179 and disk: 41.3 Gi, memory: 209.8 Gi, cores: 6, accelerators: [], preemptible: False, walltime: 00-06:07:18\n"
+                "[2026-12-31T18:35:17+0100] [I] toil.batchSystems.abstractGridEngineBatchSystem: Job minigraph_map_one with batch system ID 179 queued as job 27033604\n",
                 encoding="utf-8",
             )
             log_file = t / "cactus_pangenome.log"
@@ -497,11 +505,17 @@ class MinimalCactusTests(unittest.TestCase):
                 "Issued job 'sanitize_fasta_header_batch' kind-sanitize_fasta_header_batch/instance-xyz v1 with job batch system ID: 2 and disk: 10.0 Gi, memory: 4.0 Gi, cores: 1\n"
                 "Job sanitize_fasta_header_batch with batch system ID 2 queued as job 27005072\n"
                 '2026-12-31 14:41:05.100000: Successfully ran: "singularity --silent exec -u -B /scratch/tmp.27005072.alleonard/toilwf-1/job:/mnt --pwd /mnt /cluster/work/pausch/alex/software/cactus_hpc.sif bash -c \'set -eo pipefail && gzip -dc 051E5476_0.fa.gz | cactus_sanitizeFastaHeaders - 051E5476#0 -p > 051E5476_0.sanitized.fa\'" in 48.2 seconds and 43.4 Mi memory\n'
+                '2026-12-31 14:42:00.000000: Successfully ran: "singularity --silent exec -u -B /scratch/tmp.27005072.alleonard/toilwf-1/job:/mnt --pwd /mnt /cluster/work/pausch/alex/software/cactus_hpc.sif bgzip -@ 1 051E5476_0.sanitized.fa" in 50.0 seconds and 30.0 Mi memory\n'
                 "Issued job 'make_minigraph_fasta' kind-make_minigraph_fasta/instance-abc123 v1 with job batch system ID: 98 and disk: 20.0 Gi, memory: 16.0 Gi, cores: 2\n"
                 "Job make_minigraph_fasta with batch system ID 98 queued as job 27011585\n"
                 '2026-12-31 15:38:26.712798: Successfully ran: "singularity --silent exec -u -B /scratch/tmp.27011585.alleonard/toilwf-60cb/b791/job:/mnt --pwd /mnt /cluster/work/pausch/alex/software/cactus_hpc.sif bash -c \'set -eo pipefail && gfatools gfa2fa tmpide3wc2b/mg.gfa | sed -e \\"s/^>/>_MINIGRAPH_|/\\" | bgzip --threads 1\'" in 428.7099 seconds and 2.7 Gi memory\n'
                 "Issued job 'minigraph_map_one' kind-minigraph_map_one/instance-fckq4k_f v1 with job batch system ID: 173 and disk: 41.2 Gi, memory: 209.2 Gi, cores: 6, accelerators: [], preemptible: False, walltime: 00-03:03:04\n"
-                "Job minigraph_map_one with batch system ID 173 queued as job 27011666\n",
+                "Job minigraph_map_one with batch system ID 173 queued as job 27011666\n"
+                "Issued job 'minigraph_map_one' kind-minigraph_map_one/instance-72ubv8t5 v1 with job batch system ID: 174 and disk: 41.3 Gi, memory: 209.8 Gi, cores: 6, accelerators: [], preemptible: False, walltime: 00-03:03:04\n"
+                "Job minigraph_map_one with batch system ID 174 queued as job 27011669\n"
+                "Job failed with exit value 77: 'minigraph_map_one' kind-minigraph_map_one/instance-72ubv8t5 v1\n"
+                "Issued job 'minigraph_map_one' kind-minigraph_map_one/instance-72ubv8t5 v3 with job batch system ID: 179 and disk: 41.3 Gi, memory: 209.8 Gi, cores: 6, accelerators: [], preemptible: False, walltime: 00-06:07:18\n"
+                "Job minigraph_map_one with batch system ID 179 queued as job 27033604\n",
                 encoding="utf-8",
             )
             sacct_file = t / "sacct.parsable.tsv"
@@ -511,7 +525,11 @@ class MinimalCactusTests(unittest.TestCase):
                 "27005072.batch|batch|COMPLETED|2026-12-31T14:40:15|2026-12-31T14:40:15|120|01:50.339|1||4181880K\n"
                 "27011585|toil_job_98_make_minigraph_fasta|COMPLETED|2026-12-31T15:30:01|2026-12-31T15:30:31|500|00:08:20|2|8000Mc|\n"
                 "27011585.batch|batch|COMPLETED|2026-12-31T15:30:31|2026-12-31T15:30:31|500|00:08:20|2||6291456K\n"
-                "27011666|toil_job_173_minigraph_map_one|RUNNING|2026-12-31T15:31:02|2026-12-31T15:32:02|2640|03:40:00|6|35700Mc|\n"
+                "27011666|toil_job_173_minigraph_map_one|COMPLETED|2026-12-31T15:31:02|2026-12-31T15:31:43|10272|16:46:27|6|35702Mc|\n"
+                "27011666.batch|batch|COMPLETED|2026-12-31T15:31:43|2026-12-31T15:31:43|10272|16:46:27|6||59731876K\n"
+                "27011669|toil_job_174_minigraph_map_one|FAILED|2026-12-31T15:31:06|2026-12-31T15:31:43|11006|18:12:02|6|35812Mc|\n"
+                "27011669.batch|batch|FAILED|2026-12-31T15:31:43|2026-12-31T15:31:43|11006|18:12:02|6||57695188K\n"
+                "27033604|toil_job_179_minigraph_map_one|RUNNING|2026-12-31T18:35:17|2026-12-31T18:35:48|3481|00:00:00|6|35812Mc|\n"
                 "27013402|mg_ablat|RUNNING|2026-12-31T16:00:00|2026-12-31T16:00:00|900|00:15:00|4|4000Mc|\n",
                 encoding="utf-8",
             )
@@ -537,8 +555,18 @@ class MinimalCactusTests(unittest.TestCase):
             self.assertNotIn("27013402", {r["slurm_job_id"] for r in hot_rows})
             self.assertNotIn(("task", "mg_ablat"), by_key)
 
-            # Verify no duplicate job records from merging leader_err + cactus_log.
-            self.assertEqual(len([r for r in hot_rows if r["kind"] == "job"]), 3)
+            # No phantom 06_graphmap_join stage from bgzip matching "zip".
+            self.assertNotIn(("stage", "06_graphmap_join"), by_key)
+            bgzip_cmd = next(r for r in hot_rows if r["kind"] == "cmd" and r["name"] == "bgzip")
+            self.assertEqual(bgzip_cmd["stage"], "01_preprocess")
+
+            # Verify no cross-log duplication AND failed retry attempt preserved separately.
+            job_rows = [r for r in hot_rows if r["kind"] == "job"]
+            self.assertEqual(len(job_rows), 5)
+            job_status = {r["slurm_job_id"]: r["status"] for r in job_rows}
+            self.assertEqual(job_status["27011666"], "COMPLETED")
+            self.assertEqual(job_status["27011669"], "FAILED")
+            self.assertEqual(job_status["27033604"], "RUNNING")
 
             # Unwrapped Singularity + pipeline commands and SLURM ID extraction from /tmp.<ID>.
             san_cmd = next(r for r in hot_rows if r["kind"] == "cmd" and r["name"] == "cactus_sanitizeFastaHeaders")
@@ -563,13 +591,15 @@ class MinimalCactusTests(unittest.TestCase):
             self.assertEqual(san_task["cpu_eff_pct"], "91.9")
             self.assertEqual(san_task["wait_hours"], "0.004")
 
+            # minigraph_map_one excludes RUNNING retry (TotalCPU=00:00:00) from cpu_eff_pct denominator.
             map_task = by_key[("task", "minigraph_map_one")]
             self.assertEqual(map_task["stage"], "03_graphmap")
+            self.assertEqual(map_task["n_jobs"], "3")
             self.assertEqual(map_task["req_cores"], "6.0")
-            self.assertEqual(map_task["req_mem_gb"], "209.18")
-            self.assertEqual(map_task["cpu_hours"], "3.667")
-            self.assertEqual(map_task["cpu_eff_pct"], "83.3")
-            self.assertEqual(map_task["wait_hours"], "0.017")
+            self.assertEqual(map_task["req_mem_gb"], "209.84")
+            self.assertEqual(map_task["cpu_hours"], "34.975")
+            self.assertEqual(map_task["cpu_eff_pct"], "98.6")
+            self.assertEqual(map_task["cgroup_max_rss_gb"], "56.96")
 
 
 if __name__ == "__main__":
