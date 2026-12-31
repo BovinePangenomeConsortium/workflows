@@ -60,6 +60,10 @@ def _prepare_cactus_reference_fasta(src_fa, out_fa, valid_chroms):
     Pre-data_ingest agc_3 FASTAs carry ':1-<len>' on chromosome headers, which
     cactus_sanitizeFastaHeaders -p converts into '<chrom>_sub_0_<len>', causing
     cactus-graphmap-split to miss --refContigs and collapse them into chrOther.
+
+    TODO(data_ingest): Fix at ingestion by omitting ':1-<len>' base spans on
+    single-piece/full-span reference chromosomes (and using format_mode='intact'
+    rather than 'ragtag_preserve' for unbroken references), then remove this helper.
     """
     src_fa = Path(src_fa)
     out_fa = Path(out_fa)

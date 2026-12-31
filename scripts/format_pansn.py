@@ -64,6 +64,9 @@ def format_pansn_header(
     end: int,
     schema: str = "cactus",
 ) -> str:
+    # TODO(data_ingest): Omit ':1-<len>' (or equivalent) base spans on single-piece/
+    # full-span reference chromosomes so Cactus does not rewrite them to '_sub_0_<len>'
+    # and break --refContigs matching (enabling removal of _prepare_cactus_reference_fasta).
     prefix = f"{animal_id}#{haplotype}#{chrom}"
     if schema == "cactus":
         return f"{prefix}:{start}-{end}"
@@ -414,6 +417,8 @@ def _build_placements_already_placed(
             is_placed = False
             rank = (1, unplaced_counter, 1, loc.length, cid)
 
+        # TODO(data_ingest): Prefer format_mode='intact' (or omit base spans here) for
+        # unbroken single-piece references so Cactus keeps bare chrom names for --refContigs.
         header = format_pansn_header(
             animal_id, haplotype, chrom, 1, loc.length, schema=schema
         )
