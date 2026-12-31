@@ -77,13 +77,38 @@ class MinimalCactusTests(unittest.TestCase):
             self.assertIn("--writeLogsFromAllJobs", res.stdout)
             self.assertIn("--slurmMemPerCpu", res.stdout)
             self.assertIn("--stats", res.stdout)
-            self.assertIn("--realTimeLogging", res.stdout)
+            self.assertNotIn("--realTimeLogging", res.stdout)
+            self.assertIn("--snarlStats --chrom-vg clip", res.stdout)
             self.assertIn("--mgCores 16", res.stdout)
             self.assertIn("--indexCores 32", res.stdout)
             self.assertEqual(res.stdout.count("--consCores"), 1)
             self.assertIn("--consCores 32", res.stdout)
             self.assertNotIn("--hal", res.stdout)
             self.assertNotIn("--restart", res.stdout)
+
+            with self.subTest(default_jobstore="inside_out_dir"):
+                no_js_env = {k: v for k, v in env.items() if k != "JOBSTORE"}
+                res_js = subprocess.run(["bash", str(launcher), "Bovina"], env=no_js_env, capture_output=True, text=True, check=True)
+                self.assertIn(f"cactus-pangenome {out_dir / 'jobstore'} ", res_js.stdout)
+
+            with self.subTest(toil9_bool_write_logs="explicit_true"):
+                mock_bin = t / "mock_help_bin"
+                mock_bin.mkdir()
+                stub = mock_bin / "cactus-pangenome"
+                stub.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "cat <<'EOF'\n"
+                    "  --writeLogsFromAllJobs BOOL\n"
+                    "  --slurmMemPerCpu\n"
+                    "  --containerImage CONTAINERIMAGE\n"
+                    "EOF\n",
+                    encoding="utf-8",
+                )
+                stub.chmod(0o755)
+                help_env = {**env, "PATH": f"{mock_bin}:{env['PATH']}"}
+                res_h = subprocess.run(["bash", str(launcher), "Bovina"], env=help_env, capture_output=True, text=True, check=True)
+                self.assertIn("--writeLogsFromAllJobs True", res_h.stdout)
+                self.assertIn("--slurmMemPerCpu", res_h.stdout)
 
             with self.subTest(auto_ref_and_default_cores="from_seqfile"):
                 seqfile_hex = t / "seqfile_hex.tsv"

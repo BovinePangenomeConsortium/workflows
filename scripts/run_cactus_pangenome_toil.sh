@@ -60,9 +60,7 @@ if [[ "${BINARIES_MODE}" == "singularity" ]]; then
   export APPTAINER_CACHEDIR="${APPTAINER_CACHEDIR:-${SINGULARITY_CACHEDIR}}"
   mkdir -p "${SINGULARITY_CACHEDIR}"
 fi
-DEFAULT_JS="${OUT_DIR}/jobstore"
-if [[ "${BATCH_SYSTEM}" == "slurm" && -n "${USER:-}" && -d "/cluster/scratch/${USER}" ]]; then DEFAULT_JS="/cluster/scratch/${USER}/cactus_${GRAPH}"; fi
-JOBSTORE="${JOBSTORE:-${DEFAULT_JS}}"
+JOBSTORE="${JOBSTORE:-${OUT_DIR}/jobstore}"
 WORK_DIR="${WORK_DIR:-${TMPDIR:-/tmp}}"
 CONFIG_XML="${CONFIG_XML:-${OUT_DIR}/cactus_config.xml}"
 LOG="${OUT_DIR}/logs/cactus_pangenome.log"; RAW_STATS="${OUT_DIR}/logs/toil_stats.raw.json"; PROVENANCE="${OUT_DIR}/logs/provenance.txt"
@@ -137,18 +135,26 @@ CMD=(
   --reference "${REF_ARR[@]}" --refContigs "${CONTIG_ARR[@]}" --otherContig chrOther
   --mgSplit --clip 25000 --filter 2 --delFilter 10000000
   --unchopped-gfa full clip --gfa full clip --gbz full clip filter
-  --haplo clip --giraffe filter --lrGiraffe filter --vcf clip --snarlStats full clip --chrom-vg clip
+  --haplo clip --giraffe filter --lrGiraffe filter --vcf clip --snarlStats --chrom-vg clip
   --configFile "${CONFIG_XML}" --batchSystem "${BATCH_SYSTEM}" --binariesMode "${BINARIES_MODE}"
   --batchLogsDir "${BATCH_LOGS}" --writeLogsGzip "${WORKER_LOGS}" --maxLogFileSize "${MAX_LOG_BYTES}"
-  --workDir "${WORK_DIR}" --cleanWorkDir onSuccess --stats --logInfo --realTimeLogging --logFile "${LOG}"
+  --workDir "${WORK_DIR}" --cleanWorkDir onSuccess --stats --logInfo --logFile "${LOG}"
 )
-if [[ "${WRITE_ALL_LOGS}" -eq 1 ]] && { ! command -v cactus-pangenome >/dev/null 2>&1 || cactus-pangenome --help 2>&1 | grep -q -- '--writeLogsFromAllJobs'; }; then
-  CMD+=(--writeLogsFromAllJobs)
+HELP_TEXT=""
+if command -v cactus-pangenome >/dev/null 2>&1; then
+  HELP_TEXT="$(cactus-pangenome --help 2>&1 || true)"
 fi
-if [[ "${BATCH_SYSTEM}" == "slurm" && "${SLURM_MEM_PER_CPU:-1}" -eq 1 && " $* " != *" --slurmMemPerCpu "* ]] && { ! command -v cactus-pangenome >/dev/null 2>&1 || cactus-pangenome --help 2>&1 | grep -q -- '--slurmMemPerCpu'; }; then
+if [[ "${WRITE_ALL_LOGS}" -eq 1 ]]; then
+  if [[ -n "${HELP_TEXT}" ]] && printf '%s\n' "${HELP_TEXT}" | grep -Eq '^[[:space:]]*--writeLogsFromAllJobs([[:space:]]+[A-Z{]|=)'; then
+    CMD+=(--writeLogsFromAllJobs True)
+  elif [[ -z "${HELP_TEXT}" ]] || printf '%s\n' "${HELP_TEXT}" | grep -q -- '--writeLogsFromAllJobs'; then
+    CMD+=(--writeLogsFromAllJobs)
+  fi
+fi
+if [[ "${BATCH_SYSTEM}" == "slurm" && "${SLURM_MEM_PER_CPU:-1}" -eq 1 && " $* " != *" --slurmMemPerCpu "* ]] && { [[ -z "${HELP_TEXT}" ]] || printf '%s\n' "${HELP_TEXT}" | grep -q -- '--slurmMemPerCpu'; }; then
   CMD+=(--slurmMemPerCpu)
 fi
-if [[ "${BINARIES_MODE}" == "singularity" && -n "${CACTUS_IMAGE:-}" && -f "${CACTUS_IMAGE}" ]] && { ! command -v cactus-pangenome >/dev/null 2>&1 || cactus-pangenome --help 2>&1 | grep -q -- '--containerImage'; }; then
+if [[ "${BINARIES_MODE}" == "singularity" && -n "${CACTUS_IMAGE:-}" && -f "${CACTUS_IMAGE}" ]] && { [[ -z "${HELP_TEXT}" ]] || printf '%s\n' "${HELP_TEXT}" | grep -q -- '--containerImage'; }; then
   CMD+=(--containerImage "${CACTUS_IMAGE}")
 fi
 if [[ "${BATCH_SYSTEM}" != "single_machine" && "${BATCH_SYSTEM}" != "singleMachine" ]]; then
