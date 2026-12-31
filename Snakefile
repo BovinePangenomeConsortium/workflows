@@ -139,8 +139,13 @@ def minigraph_target_outputs():
     return [f"analyses/minigraph/{g}/L{L}/mg.gfa" for g in graphs]
 
 
+def cactus_prepare_target_outputs():
+    graphs = _resolve_workflow_graphs("cactus", ("Bovina", "Bovinae", "BosTaurus_n1", "All"))
+    return [f"analyses/cactus/{g}/seqfile.tsv" for g in graphs]
+
+
 def cactus_target_outputs():
-    graphs = _resolve_workflow_graphs("cactus", ("BosTaurus_n1", "Bovinae", "All"))
+    graphs = _resolve_workflow_graphs("cactus", ("Bovina", "Bovinae", "BosTaurus_n1", "All"))
     return [f"analyses/cactus/{g}/graph.gbz" for g in graphs]
 
 
@@ -187,6 +192,12 @@ rule pangene:
 rule minigraph:
     input:
         minigraph_target_outputs(),
+    localrule: True
+
+
+rule cactus_prepare:
+    input:
+        cactus_prepare_target_outputs(),
     localrule: True
 
 

@@ -71,7 +71,8 @@ Every workflow exposes a clean top-level Snakemake target (see `config/bpc_workf
 - `satellites` (alias `satellite`): Run KMC/SRF discovery, unified catalog clustering/realignment, BTSAT1 genotyping, array verification, chrom-end/telomere scans, and build `analyses/satellites/results/<graph>/`.
 - `pangene`: Prepare/cluster the pan-proteome, run minisplice + single-pass miniprot alignment, build tiered pangene GFAs/matrices/calls + lineage CNV/PAV analysis, and package `analyses/pangene/results/<graph>.<peptides>.<clustered>.tar.gz`.
 - `minigraph`: Construct minigraph GFA and call paths (`analyses/minigraph/<graph>/L<L>/mg.gfa`).
-- `cactus`: Build Minigraph-Cactus graph (`analyses/cactus/<graph>/graph.gbz`).
+- `cactus_prepare`: Write PanSN `analyses/cactus/<graph>/seqfile.tsv` pointing directly to existing `assemblies_dir/*.fa.gz` files (with the raw primary reference first).
+- `cactus`: Submit `CACTUS_IMAGE=/path/to/cactus.sif CACTUS_ROOT=/path/to/cactus sbatch scripts/run_cactus_pangenome_toil.sh Bovina` (single `cactus-pangenome` Toil leader with GitHub tip/Singularity `.sif` support, auto `--slurmMemPerCpu`, `CACTUS_LOG_MEMORY=1`, provenance capture, full worker logs, and `logs/step_timings.tsv` + `logs/command_hotspots.tsv`) to build `analyses/cactus/<graph>/graph.gbz` (plus GFA, HAL, and VCF outputs).
 - `all` (default): Run all of the above targets.
 
 Targets can be combined directly in one command and overridden via `--config`:
