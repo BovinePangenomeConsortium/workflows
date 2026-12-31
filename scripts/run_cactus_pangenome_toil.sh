@@ -100,6 +100,7 @@ def add_flags(attr, flags):
     toks = re.sub(r"(?:^|\s)-j\s*\S+", "", gm.attrib.get(attr, "")).split()
     return " ".join(toks + [f for f in flags if f not in toks] + ["-j", div])
 gm.attrib.update({
+    "dotHaplotypes": "0",
     "PAFDivergentStretchFilter": "0",
     "collapse": "0" if gm.attrib.get("collapse") == "0" else "none",
     "minigraphConstructOptions": add_flags("minigraphConstructOptions", ["--ggs-cnv", "--ggs-ends"]),

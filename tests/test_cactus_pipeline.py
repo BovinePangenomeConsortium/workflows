@@ -100,6 +100,7 @@ class MinimalCactusTests(unittest.TestCase):
             gm, gms = root.find(".//graphmap"), root.find(".//graphmap_split")
             assert gm is not None and gms is not None
             self.assertEqual(gm.attrib["minigraphSortInput"], "mash")
+            self.assertEqual(gm.attrib["dotHaplotypes"], "0")
             self.assertEqual(gm.attrib["PAFDivergentStretchFilter"], "0")
             self.assertEqual(gm.attrib["collapse"], "none")
             self.assertIn("--ggs-cnv", gm.attrib["minigraphConstructOptions"])
@@ -305,6 +306,11 @@ class MinimalCactusTests(unittest.TestCase):
                 self.assertEqual(ns["LINEAR_REFERENCE_ID"], "ARS_UCD2.0")
                 self.assertEqual(ns["resolve_reference_fasta"]("ARS_UCD2.0"), "/data/ARS.fa")
                 self.assertEqual(Path(ns["resolve_reference_fasta"]("85D7A68E.0")), Path("agc_3/85D7A68E_0.fa.gz"))
+                for ref_alias in ("85D7A68E#0", "85D7A68E_0"):
+                    rec_alias = ns["resolve_reference_record"](ref_alias)
+                    self.assertIsNotNone(rec_alias)
+                    self.assertEqual(rec_alias.sample, "85D7A68E_0")
+                    self.assertEqual(f"{rec_alias.animal_id}#{rec_alias.haplotype}", "85D7A68E#0")
 
                 def _det_samples(wc):
                     return manifest_mod.resolve_graph_samples(ns["manifest_list"], wc.graph, config)

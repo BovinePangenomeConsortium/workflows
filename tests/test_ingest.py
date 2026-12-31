@@ -79,7 +79,7 @@ class ManifestTests(unittest.TestCase):
             )
             self.assertEqual(
                 manifest.cactus_seqfile_name(records[0], ["ARS_UCD2.0"]),
-                "A1.1",
+                "A1#1",
             )
 
             cfg = {

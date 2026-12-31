@@ -313,11 +313,11 @@ def cactus_seqfile_name(
     record: AssemblyRecord,
     reference_ids: Iterable[str] = (),
 ) -> str:
-    """Return Cactus seqfile genome identifier, avoiding '.0' suffix on reference haplotypes."""
+    """Return Cactus PanSN seqfile genome identifier (SAMPLE#HAPLOTYPE), omitting '#0' for bare reference IDs."""
     ref_set = {str(r).strip() for r in reference_ids if str(r).strip()}
     if record.haplotype == "0" and record.animal_id in ref_set:
         return record.animal_id
-    return f"{record.animal_id}.{record.haplotype}"
+    return f"{record.animal_id}#{record.haplotype}"
 
 
 def resolve_graph_choices(
