@@ -477,6 +477,100 @@ class MinimalCactusTests(unittest.TestCase):
             self.assertTrue(hotspots.exists())
             self.assertIn("vg_gbwt", hotspots.read_text(encoding="utf-8"))
 
+    def test_toil9_singularity_log_and_sacct_enrichment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            leader_err = t / "cactus_toil.27004839.err"
+            leader_err.write_text(
+                "[2026-12-31T14:40:00+0100] [I] toil.leader: Issued job 'sanitize_fasta_header_batch' kind-sanitize_fasta_header_batch/instance-xyz v1 with job batch system ID: 2 and disk: 10.0 Gi, memory: 4.0 Gi, cores: 1\n"
+                "[2026-12-31T14:40:01+0100] [I] toil.batchSystems.abstractGridEngineBatchSystem: Job sanitize_fasta_header_batch with batch system ID 2 queued as job 27005072\n"
+                "[2026-12-31T14:42:15+0100] [I] toil.leader: Job ended: 'sanitize_fasta_header_batch' kind-sanitize_fasta_header_batch/instance-xyz v1\n"
+                "[2026-12-31T15:30:00+0100] [I] toil.leader: Issued job 'make_minigraph_fasta' kind-make_minigraph_fasta/instance-abc123 v1 with job batch system ID: 98 and disk: 20.0 Gi, memory: 16.0 Gi, cores: 2\n"
+                "[2026-12-31T15:30:01+0100] [I] toil.batchSystems.abstractGridEngineBatchSystem: Job make_minigraph_fasta with batch system ID 98 queued as job 27011585\n"
+                "[2026-12-31T15:39:00+0100] [I] toil.leader: Job ended: 'make_minigraph_fasta' kind-make_minigraph_fasta/instance-abc123 v1\n"
+                "[2026-12-31T15:31:00+0100] [I] toil.leader: Issued job 'minigraph_map_one' kind-minigraph_map_one/instance-fckq4k_f v1 with job batch system ID: 173 and disk: 41.2 Gi, memory: 209.2 Gi, cores: 6, accelerators: [], preemptible: False, walltime: 00-03:03:04\n"
+                "[2026-12-31T15:31:02+0100] [I] toil.batchSystems.abstractGridEngineBatchSystem: Job minigraph_map_one with batch system ID 173 queued as job 27011666\n",
+                encoding="utf-8",
+            )
+            log_file = t / "cactus_pangenome.log"
+            log_file.write_text(
+                "Issued job 'sanitize_fasta_header_batch' kind-sanitize_fasta_header_batch/instance-xyz v1 with job batch system ID: 2 and disk: 10.0 Gi, memory: 4.0 Gi, cores: 1\n"
+                "Job sanitize_fasta_header_batch with batch system ID 2 queued as job 27005072\n"
+                '2026-12-31 14:41:05.100000: Successfully ran: "singularity --silent exec -u -B /scratch/tmp.27005072.alleonard/toilwf-1/job:/mnt --pwd /mnt /cluster/work/pausch/alex/software/cactus_hpc.sif bash -c \'set -eo pipefail && gzip -dc 051E5476_0.fa.gz | cactus_sanitizeFastaHeaders - 051E5476#0 -p > 051E5476_0.sanitized.fa\'" in 48.2 seconds and 43.4 Mi memory\n'
+                "Issued job 'make_minigraph_fasta' kind-make_minigraph_fasta/instance-abc123 v1 with job batch system ID: 98 and disk: 20.0 Gi, memory: 16.0 Gi, cores: 2\n"
+                "Job make_minigraph_fasta with batch system ID 98 queued as job 27011585\n"
+                '2026-12-31 15:38:26.712798: Successfully ran: "singularity --silent exec -u -B /scratch/tmp.27011585.alleonard/toilwf-60cb/b791/job:/mnt --pwd /mnt /cluster/work/pausch/alex/software/cactus_hpc.sif bash -c \'set -eo pipefail && gfatools gfa2fa tmpide3wc2b/mg.gfa | sed -e \\"s/^>/>_MINIGRAPH_|/\\" | bgzip --threads 1\'" in 428.7099 seconds and 2.7 Gi memory\n'
+                "Issued job 'minigraph_map_one' kind-minigraph_map_one/instance-fckq4k_f v1 with job batch system ID: 173 and disk: 41.2 Gi, memory: 209.2 Gi, cores: 6, accelerators: [], preemptible: False, walltime: 00-03:03:04\n"
+                "Job minigraph_map_one with batch system ID 173 queued as job 27011666\n",
+                encoding="utf-8",
+            )
+            sacct_file = t / "sacct.parsable.tsv"
+            sacct_file.write_text(
+                "JobID|JobName|State|Submit|Start|ElapsedRaw|TotalCPU|ReqCPUS|ReqMem|MaxRSS\n"
+                "27005072|toil_job_2_sanitize_fasta_header_batch|COMPLETED|2026-12-31T14:40:00|2026-12-31T14:40:15|120|01:50.339|1|4000Mc|\n"
+                "27005072.batch|batch|COMPLETED|2026-12-31T14:40:15|2026-12-31T14:40:15|120|01:50.339|1||4181880K\n"
+                "27011585|toil_job_98_make_minigraph_fasta|COMPLETED|2026-12-31T15:30:01|2026-12-31T15:30:31|500|00:08:20|2|8000Mc|\n"
+                "27011585.batch|batch|COMPLETED|2026-12-31T15:30:31|2026-12-31T15:30:31|500|00:08:20|2||6291456K\n"
+                "27011666|toil_job_173_minigraph_map_one|RUNNING|2026-12-31T15:31:02|2026-12-31T15:32:02|2640|03:40:00|6|35700Mc|\n"
+                "27013402|mg_ablat|RUNNING|2026-12-31T16:00:00|2026-12-31T16:00:00|900|00:15:00|4|4000Mc|\n",
+                encoding="utf-8",
+            )
+            out_tsv = t / "step_timings.tsv"
+            hot_tsv = t / "command_hotspots.tsv"
+            subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "cactus_benchmark_report.py"),
+                    "--cactus-log", str(log_file),
+                    "--leader-err", str(leader_err),
+                    "--sacct", str(sacct_file),
+                    "-o", str(out_tsv),
+                    "--hotspots", str(hot_tsv),
+                ],
+                check=True,
+            )
+            with out_tsv.open("r", encoding="utf-8") as fin:
+                by_key = {(r["scope"], r["name"]): r for r in csv.DictReader(fin, delimiter="\t")}
+            with hot_tsv.open("r", encoding="utf-8") as fin:
+                hot_rows = list(csv.DictReader(fin, delimiter="\t"))
+
+            # Unrelated SLURM job must be excluded completely.
+            self.assertNotIn("27013402", {r["slurm_job_id"] for r in hot_rows})
+            self.assertNotIn(("task", "mg_ablat"), by_key)
+
+            # Verify no duplicate job records from merging leader_err + cactus_log.
+            self.assertEqual(len([r for r in hot_rows if r["kind"] == "job"]), 3)
+
+            # Unwrapped Singularity + pipeline commands and SLURM ID extraction from /tmp.<ID>.
+            san_cmd = next(r for r in hot_rows if r["kind"] == "cmd" and r["name"] == "cactus_sanitizeFastaHeaders")
+            self.assertEqual(san_cmd["stage"], "01_preprocess")
+            self.assertEqual(san_cmd["slurm_job_id"], "27005072")
+            self.assertEqual(san_cmd["target"], "051E5476_0")
+            self.assertEqual(san_cmd["req_mem_gb"], "3.91")
+            self.assertEqual(san_cmd["peak_mem_gb"], "0.04")
+
+            gfa_cmd = next(r for r in hot_rows if r["kind"] == "cmd" and r["name"] == "gfatools_gfa2fa")
+            self.assertEqual(gfa_cmd["stage"], "03_graphmap")
+            self.assertEqual(gfa_cmd["slurm_job_id"], "27011585")
+            self.assertEqual(gfa_cmd["wall_sec"], "428.71")
+            self.assertEqual(gfa_cmd["peak_mem_gb"], "2.7")
+
+            # Verify task-level sacct CPU, wait, per-CPU memory scaling, and process vs cgroup RSS separation.
+            san_task = by_key[("task", "sanitize_fasta_header_batch")]
+            self.assertEqual(san_task["n_jobs"], "1")
+            self.assertEqual(san_task["req_mem_gb"], "3.91")
+            self.assertEqual(san_task["max_mem_gb"], "0.04")
+            self.assertEqual(san_task["cgroup_max_rss_gb"], "3.99")
+            self.assertEqual(san_task["cpu_eff_pct"], "91.9")
+            self.assertEqual(san_task["wait_hours"], "0.004")
+
+            map_task = by_key[("task", "minigraph_map_one")]
+            self.assertEqual(map_task["stage"], "03_graphmap")
+            self.assertEqual(map_task["req_cores"], "6.0")
+            self.assertEqual(map_task["req_mem_gb"], "209.18")
+            self.assertEqual(map_task["cpu_hours"], "3.667")
+            self.assertEqual(map_task["cpu_eff_pct"], "83.3")
+            self.assertEqual(map_task["wait_hours"], "0.017")
+
 
 if __name__ == "__main__":
     unittest.main()

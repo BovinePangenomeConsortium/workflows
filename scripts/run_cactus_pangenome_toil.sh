@@ -213,7 +213,14 @@ finalize() {
     toil stats "${JOBSTORE}" > "${OUT_DIR}/logs/toil_stats.txt" 2>/dev/null || true
     toil stats --raw "${JOBSTORE}" > "${RAW_STATS}" 2>/dev/null || true
   fi
-  python3 "${SCRIPT_DIR}/cactus_benchmark_report.py" --toil-raw "${RAW_STATS}" --cactus-log "${LOG}" --wall-sec "${wall}" -o "${TIMINGS_TSV}" --hotspots "${HOTSPOTS_TSV}" || true
+  local report_args=(--toil-raw "${RAW_STATS}" --cactus-log "${LOG}" --wall-sec "${wall}" -o "${TIMINGS_TSV}" --hotspots "${HOTSPOTS_TSV}")
+  if [[ -n "${SLURM_JOB_ID:-}" && -f "analyses/cactus/logs/cactus_toil.${SLURM_JOB_ID}.err" ]]; then
+    report_args+=(--leader-err "analyses/cactus/logs/cactus_toil.${SLURM_JOB_ID}.err")
+  fi
+  if [[ "${BATCH_SYSTEM}" == "slurm" ]] && command -v sacct >/dev/null 2>&1; then
+    report_args+=(--sacct auto --sacct-out "${OUT_DIR}/logs/sacct.parsable.tsv")
+  fi
+  python3 "${SCRIPT_DIR}/cactus_benchmark_report.py" "${report_args[@]}" || true
   if [[ "${exit_rc}" -ne 0 ]]; then echo "cactus-pangenome failed (exit ${exit_rc}); jobStore retained at ${JOBSTORE}." >&2
   elif [[ "${KEEP_JOBSTORE:-0}" -eq 0 && -e "${JOBSTORE}" ]]; then toil clean "${JOBSTORE}" >/dev/null 2>&1 || rm -rf "${JOBSTORE}"; fi
 }
