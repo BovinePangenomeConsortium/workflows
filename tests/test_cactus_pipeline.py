@@ -60,6 +60,8 @@ class MinimalCactusTests(unittest.TestCase):
                 "JOBSTORE": str(js),
                 "CACTUS_ROOT": str(cactus_root),
                 "BATCH_SYSTEM": "slurm",
+                "SLURM_MEM_PER_CPU": "4000",
+                "TMPDIR": "/scratch/tmp.999999.user",
                 "TOIL_SLURM_ARGS": "-A myacct -p long",
                 "DRY_RUN": "1",
             }
@@ -69,6 +71,7 @@ class MinimalCactusTests(unittest.TestCase):
             )
             self.assertIn("TOIL_SLURM_ARGS=-A myacct -p long\n", res.stdout)
             self.assertNotIn("-t 2880", res.stdout)
+            self.assertNotIn("--workDir", res.stdout)
             self.assertIn("CACTUS_LOG_MEMORY=1", res.stdout)
             self.assertIn(f"PATH={cactus_root / 'bin'}:", res.stdout)
             self.assertIn("--binariesMode local", res.stdout)
@@ -123,6 +126,20 @@ class MinimalCactusTests(unittest.TestCase):
                     capture_output=True, text=True, check=True,
                 )
                 self.assertIn("TOIL_SLURM_ARGS=-A myacct -p long -t 2880\n", res_t.stdout)
+
+            with self.subTest(workdir_modes="explicit_and_single_machine"):
+                res_wd = subprocess.run(
+                    ["bash", str(launcher), "Bovina"],
+                    env={**env, "WORK_DIR": "/shared/work"},
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertIn("--workDir /shared/work", res_wd.stdout)
+                res_sm = subprocess.run(
+                    ["bash", str(launcher), "Bovina"],
+                    env={**env, "BATCH_SYSTEM": "single_machine"},
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertIn("--workDir /scratch/tmp.999999.user", res_sm.stdout)
 
             with self.subTest(auto_ref_and_default_cores="from_seqfile"):
                 seqfile_hex = t / "seqfile_hex.tsv"

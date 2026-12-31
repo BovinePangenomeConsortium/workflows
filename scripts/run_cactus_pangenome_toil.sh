@@ -61,7 +61,11 @@ if [[ "${BINARIES_MODE}" == "singularity" ]]; then
   mkdir -p "${SINGULARITY_CACHEDIR}"
 fi
 JOBSTORE="${JOBSTORE:-${OUT_DIR}/jobstore}"
-WORK_DIR="${WORK_DIR:-${TMPDIR:-/tmp}}"
+if [[ "${BATCH_SYSTEM}" == "single_machine" || "${BATCH_SYSTEM}" == "singleMachine" ]]; then
+  WORK_DIR="${WORK_DIR:-${TMPDIR:-/tmp}}"
+else
+  WORK_DIR="${WORK_DIR:-}"
+fi
 CONFIG_XML="${CONFIG_XML:-${OUT_DIR}/cactus_config.xml}"
 LOG="${OUT_DIR}/logs/cactus_pangenome.log"; RAW_STATS="${OUT_DIR}/logs/toil_stats.raw.json"; PROVENANCE="${OUT_DIR}/logs/provenance.txt"
 BATCH_LOGS="${OUT_DIR}/logs/toil_batch"; WORKER_LOGS="${OUT_DIR}/logs/worker_logs"
@@ -138,8 +142,11 @@ CMD=(
   --haplo clip --giraffe filter --lrGiraffe filter --vcf clip --snarlStats --chrom-vg clip
   --configFile "${CONFIG_XML}" --batchSystem "${BATCH_SYSTEM}" --binariesMode "${BINARIES_MODE}"
   --batchLogsDir "${BATCH_LOGS}" --writeLogsGzip "${WORKER_LOGS}" --maxLogFileSize "${MAX_LOG_BYTES}"
-  --workDir "${WORK_DIR}" --cleanWorkDir onSuccess --stats --logInfo --logFile "${LOG}"
+  --cleanWorkDir onSuccess --stats --logInfo --logFile "${LOG}"
 )
+if [[ -n "${WORK_DIR}" ]]; then
+  CMD+=(--workDir "${WORK_DIR}")
+fi
 HELP_TEXT=""
 if command -v cactus-pangenome >/dev/null 2>&1; then
   HELP_TEXT="$(cactus-pangenome --help 2>&1 || true)"
@@ -151,7 +158,7 @@ if [[ "${WRITE_ALL_LOGS}" -eq 1 ]]; then
     CMD+=(--writeLogsFromAllJobs)
   fi
 fi
-if [[ "${BATCH_SYSTEM}" == "slurm" && "${SLURM_MEM_PER_CPU:-1}" -eq 1 && " $* " != *" --slurmMemPerCpu "* ]] && [[ -z "${HELP_TEXT}" || "${HELP_TEXT}" == *"--slurmMemPerCpu"* ]]; then
+if [[ "${BATCH_SYSTEM}" == "slurm" && "${TOIL_SLURM_MEM_PER_CPU:-1}" -eq 1 && " $* " != *" --slurmMemPerCpu "* ]] && [[ -z "${HELP_TEXT}" || "${HELP_TEXT}" == *"--slurmMemPerCpu"* ]]; then
   CMD+=(--slurmMemPerCpu)
 fi
 if [[ "${BINARIES_MODE}" == "singularity" && -n "${CACTUS_IMAGE:-}" && -f "${CACTUS_IMAGE}" ]] && [[ -z "${HELP_TEXT}" || "${HELP_TEXT}" == *"--containerImage"* ]]; then
@@ -211,4 +218,7 @@ finalize() {
   elif [[ "${KEEP_JOBSTORE:-0}" -eq 0 && -e "${JOBSTORE}" ]]; then toil clean "${JOBSTORE}" >/dev/null 2>&1 || rm -rf "${JOBSTORE}"; fi
 }
 trap finalize EXIT
+if [[ "${BATCH_SYSTEM}" == "slurm" && -z "${WORK_DIR}" ]]; then
+  unset TMPDIR
+fi
 "${CMD[@]}"
