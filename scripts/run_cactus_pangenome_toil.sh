@@ -501,6 +501,9 @@ finalize() {
     report_args+=(--sacct auto --sacct-out "${SACCT_OUT}")
   fi
   python3 "${SCRIPT_DIR}/cactus_benchmark_report.py" "${report_args[@]}" || true
+  if [[ -f "${SCRIPT_DIR}/plot_cactus_benchmark.py" ]] && python3 -c "import matplotlib" >/dev/null 2>&1; then
+    python3 "${SCRIPT_DIR}/plot_cactus_benchmark.py" --timings "${TIMINGS_TSV}" --hotspots "${HOTSPOTS_TSV}" --out-dir "${OUT_DIR}/logs/plots" --title-prefix "${GRAPH}" >/dev/null 2>&1 || true
+  fi
   if [[ "${exit_rc}" -ne 0 ]]; then echo "${HELP_BIN} failed (exit ${exit_rc}); jobStore retained at ${JOBSTORE}." >&2
   elif [[ "${KEEP_JOBSTORE:-0}" -eq 0 && -e "${JOBSTORE}" ]]; then toil clean "${JOBSTORE}" >/dev/null 2>&1 || rm -rf "${JOBSTORE}"; fi
 }

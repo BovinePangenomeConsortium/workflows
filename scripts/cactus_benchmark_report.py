@@ -12,15 +12,19 @@ STAGE_COLS = (
     "scope", "stage", "name", "n_jobs", "wall_sec", "wall_hm", "worker_hours", "cpu_hours",
     "req_cores", "cpu_eff_pct", "wait_hours", "req_mem_gb", "median_mem_gb", "max_mem_gb",
     "mem_eff_pct", "median_job_sec", "max_job_sec", "straggler_ratio", "cgroup_max_rss_gb",
+    "req_wall_sec", "wall_eff_pct",
 )
 HOT_COLS = (
     "kind", "stage", "name", "target", "slurm_job_id", "status", "wall_sec", "wall_hm",
     "req_cores", "req_mem_gb", "peak_mem_gb", "detail", "cgroup_rss_gb",
+    "req_wall_sec", "cpu_sec", "eff_threads", "wait_sec",
 )
 TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)")
 ISSUED_RE = re.compile(
     r"Issued job\s+['\"]?(?P<name>[^'\"\s]+)['\"]?(?:\s+(?P<inst>\S+))?(?:\s+(?P<ver>v\d+))?\s+with job batch system ID:\s*(?P<batch>\S+)"
-    r"(?:.*?memory:\s*(?P<mem>[\d.]+\s*[KMGT]?i?B?))?(?:.*?cores:\s*(?P<cores>[\d.]+))?",
+    r"(?:.*?memory:\s*(?P<mem>[\d.]+\s*[KMGT]?i?B?))?"
+    r"(?:.*?cores:\s*(?P<cores>[\d.]+))?"
+    r"(?:.*?walltime:\s*(?P<walltime>\d+(?:-\d+)?:\d{2}:\d{2}|\d+(?:\.\d+)?))?",
     re.I,
 )
 QUEUED_RE = re.compile(
@@ -48,7 +52,7 @@ STREAM_HELPERS = {
 }
 SINGULARITY_2ARG_FLAGS = {"-B", "--bind", "--pwd", "-W", "--workdir", "-H", "--home", "--env", "--env-file", "--mount", "--scratch"}
 WRAPPER_2ARG_FLAGS = {"-f", "-o", "--format", "--output", "-n", "--adjustment"}
-SACCT_FIELDS = "JobID,JobName,State,Submit,Start,ElapsedRaw,TotalCPU,ReqCPUS,ReqMem,MaxRSS"
+SACCT_FIELDS = "JobID,JobName,State,Submit,Start,Timelimit,ElapsedRaw,TotalCPU,ReqCPUS,ReqMem,MaxRSS"
 
 
 def fmt_hm(sec: float | None) -> str:
@@ -272,7 +276,9 @@ def _compute_bounds(jobs: list[dict[str, Any]], cmds: list[dict[str, Any]]) -> d
 
 
 def _link_cmds_to_jobs(cmds: list[dict[str, Any]], jobs: list[dict[str, Any]]) -> None:
+    from collections import Counter
     slurm_to_job = {j["slurm_job_id"]: j for j in jobs if j.get("slurm_job_id")}
+    targets_by_sid: dict[str, list[str]] = {}
     for c in cmds:
         sid = c.get("slurm_job_id")
         if sid and sid in slurm_to_job:
@@ -282,6 +288,15 @@ def _link_cmds_to_jobs(cmds: list[dict[str, Any]], jobs: list[dict[str, Any]]) -
             if c["peak_mem_gb"] > j["peak_mem_gb"]: j["peak_mem_gb"] = c["peak_mem_gb"]
             if (c["stage"] == "07_other" or c["name"].lower() in STREAM_HELPERS) and j["stage"] != "07_other":
                 c["stage"] = j["stage"]
+            if c.get("target"):
+                targets_by_sid.setdefault(sid, []).append(c["target"])
+    chrom_re = re.compile(r"^(?:chrother|(?:chr)?(?:[1-9]\d?|X|Y|MT?))$", re.I)
+    for sid, tlist in targets_by_sid.items():
+        j = slurm_to_job[sid]
+        if j.get("target"):
+            continue
+        chrom_hit = next((t for t in tlist if chrom_re.match(t)), "")
+        j["target"] = chrom_hit if chrom_hit else Counter(tlist).most_common(1)[0][0]
 
 
 def _as_path_list(paths: Path | list[Path] | None) -> list[Path]:
@@ -339,6 +354,7 @@ def parse_log_files(
                     prev_batch_num = bnum
                 req_mem = mem_str_gb(m.group("mem"))
                 req_cores = float(m.group("cores")) if m.group("cores") else 0.0
+                req_wall = dur_sec(m.group("walltime"))
                 detail = f"{inst_id} {ver}".strip() if (inst_id and ver) else (inst_id or jname)
                 # Key batch_id per leader/restart session so Toil restarts resetting IDs to 1 never collide.
                 rec = inst_ver_to_job.get((inst_id, ver)) if (inst_id and not base_session.startswith("leader:")) else None
@@ -356,7 +372,8 @@ def parse_log_files(
                         "kind": "job", "stage": classify(jname), "name": jname, "target": "",
                         "slurm_job_id": batch_id, "batch_id": batch_id, "has_external_slurm_id": False,
                         "status": "RUNNING", "start_ts": eff_ts, "end_ts": None, "wall_sec": 0.0,
-                        "cpu_sec": 0.0, "wait_sec": 0.0, "req_cores": req_cores, "req_mem_gb": req_mem,
+                        "req_wall_sec": req_wall, "cpu_sec": 0.0, "wait_sec": 0.0,
+                        "req_cores": req_cores, "req_mem_gb": req_mem,
                         "peak_mem_gb": 0.0, "cgroup_rss_gb": 0.0, "detail": detail,
                     }
                     jobs.append(rec)
@@ -367,6 +384,7 @@ def parse_log_files(
                     if rec["start_ts"] is None and eff_ts is not None: rec["start_ts"] = eff_ts
                     if req_cores > 0 and rec["req_cores"] == 0.0: rec["req_cores"] = req_cores
                     if req_mem > 0 and rec["req_mem_gb"] == 0.0: rec["req_mem_gb"] = req_mem
+                    if req_wall > 0 and rec.get("req_wall_sec", 0.0) == 0.0: rec["req_wall_sec"] = req_wall
                     if inst_id and rec["detail"] == jname: rec["detail"] = detail
                     if inst_id and inst_id not in active_by_instance: active_by_instance[inst_id] = rec
                     if inst_id and (inst_id, ver) not in inst_ver_to_job: inst_ver_to_job[(inst_id, ver)] = rec
@@ -380,7 +398,8 @@ def parse_log_files(
                         "kind": "job", "stage": classify(jname), "name": jname, "target": "",
                         "slurm_job_id": slurm_id, "batch_id": batch_id, "has_external_slurm_id": True,
                         "status": "RUNNING", "start_ts": eff_ts, "end_ts": None, "wall_sec": 0.0,
-                        "cpu_sec": 0.0, "wait_sec": 0.0, "req_cores": 0.0, "req_mem_gb": 0.0,
+                        "req_wall_sec": 0.0, "cpu_sec": 0.0, "wait_sec": 0.0,
+                        "req_cores": 0.0, "req_mem_gb": 0.0,
                         "peak_mem_gb": 0.0, "cgroup_rss_gb": 0.0, "detail": jname,
                     }
                     jobs.append(rec)
@@ -462,13 +481,16 @@ def parse_sacct_text(text: str, known_slurm_ids: set[str], default_tz: timezone)
         if col_map is not None:
             raw_id = get("jobid"); jname = get("jobname"); state = get("state")
             submit_s = get("submit"); start_s = get("start")
+            tl_s = get("timelimit"); tl_raw_s = get("timelimitraw")
             elapsed_s = get("elapsedraw") or get("elapsed")
             cpu_s = get("totalcpu"); req_cpus_s = get("reqcpus")
             req_mem_s = get("reqmem"); max_rss_s = get("maxrss")
         elif len(parts) >= 11:
             raw_id, jname, _part, state, submit_s, start_s, elapsed_s, cpu_s, req_cpus_s, req_mem_s, max_rss_s = (x.strip() for x in parts[:11])
+            tl_s = tl_raw_s = ""
         elif len(parts) == 10:
             raw_id, jname, state, submit_s, start_s, elapsed_s, cpu_s, req_cpus_s, req_mem_s, max_rss_s = (x.strip() for x in parts[:10])
+            tl_s = tl_raw_s = ""
         else:
             continue
 
@@ -485,13 +507,19 @@ def parse_sacct_text(text: str, known_slurm_ids: set[str], default_tz: timezone)
 
         entry = rows.setdefault(base_id, {
             "slurm_job_id": base_id, "job_name": "", "status": "", "submit_ts": None, "start_ts": None,
-            "elapsed_sec": 0.0, "cpu_sec": 0.0, "req_cores": 0.0, "req_mem_gb": 0.0, "cgroup_rss_gb": 0.0,
+            "req_wall_sec": 0.0, "elapsed_sec": 0.0, "cpu_sec": 0.0, "req_cores": 0.0, "req_mem_gb": 0.0,
+            "cgroup_rss_gb": 0.0,
         })
         if not is_step:
             if jname: entry["job_name"] = jname
             if state: entry["status"] = state.split()[0].upper()
             entry["submit_ts"] = parse_ts(submit_s, default_tz)
             entry["start_ts"] = parse_ts(start_s, default_tz)
+            tl_sec = dur_sec(tl_s)
+            if tl_sec <= 0.0 and tl_raw_s.isdigit():
+                tl_sec = float(tl_raw_s) * 60.0
+            if tl_sec > 0.0:
+                entry["req_wall_sec"] = max(entry["req_wall_sec"], tl_sec)
             entry["elapsed_sec"] = max(entry["elapsed_sec"], dur_sec(elapsed_s))
             try: entry["req_cores"] = float(req_cpus_s) if req_cpus_s else entry["req_cores"]
             except ValueError: pass
@@ -545,14 +573,15 @@ def enrich_with_sacct(
                 "kind": "job", "stage": classify(jname), "name": jname, "target": "",
                 "slurm_job_id": sid, "batch_id": "", "status": s["status"] or "UNKNOWN",
                 "start_ts": s["start_ts"], "end_ts": None, "wall_sec": s["elapsed_sec"],
-                "cpu_sec": s["cpu_sec"], "wait_sec": 0.0, "req_cores": s["req_cores"],
-                "req_mem_gb": s["req_mem_gb"], "peak_mem_gb": 0.0, "cgroup_rss_gb": s["cgroup_rss_gb"],
-                "detail": s["job_name"] or sid,
+                "req_wall_sec": s["req_wall_sec"], "cpu_sec": s["cpu_sec"], "wait_sec": 0.0,
+                "req_cores": s["req_cores"], "req_mem_gb": s["req_mem_gb"], "peak_mem_gb": 0.0,
+                "cgroup_rss_gb": s["cgroup_rss_gb"], "detail": s["job_name"] or sid,
             }
             jobs.append(rec); by_sid[sid] = rec
         else:
             if s["status"]: rec["status"] = s["status"]
             if s["elapsed_sec"] > 0: rec["wall_sec"] = s["elapsed_sec"]
+            if s["req_wall_sec"] > 0: rec["req_wall_sec"] = s["req_wall_sec"]
             if s["cpu_sec"] > 0: rec["cpu_sec"] = s["cpu_sec"]
             if s["req_cores"] > 0: rec["req_cores"] = s["req_cores"]
             if s["req_mem_gb"] > 0: rec["req_mem_gb"] = s["req_mem_gb"]
@@ -650,6 +679,7 @@ def build_reports(
             cmd_peak = max(cmd_peak_name.get(name, 0.0), cmd_peak_name.get(short_name, 0.0))
             max_m = max(raw_mem_gb(float(info.get("max_memory") or 0.0)), cmd_peak, job_peak)
             cg_max = max((float(j.get("cgroup_rss_gb", 0.0)) for j in matched), default=0.0)
+            req_w = max((float(j.get("req_wall_sec", 0.0)) for j in matched), default=0.0)
             med_s, max_s = float(info.get("median_time") or 0.0), float(info.get("max_time") or 0.0)
             tasks.append({
                 "scope": "task", "stage": classify(name), "name": display_name, "n_jobs": int(round(float(info.get("total_number") or 0))),
@@ -661,6 +691,8 @@ def build_reports(
                 "median_job_sec": round(med_s, 1) if med_s else "", "max_job_sec": round(max_s, 1) if max_s else "",
                 "straggler_ratio": f"{max_s / med_s:.2f}" if med_s > 0 and max_s > 0 else "",
                 "cgroup_max_rss_gb": round(cg_max, 2) if cg_max > 0 else "",
+                "req_wall_sec": round(req_w, 1) if req_w > 0 else "",
+                "wall_eff_pct": pct(max_s, req_w),
                 "_cpu_den": c_den,
             })
     else:
@@ -671,6 +703,7 @@ def build_reports(
             wait_h = sum(float(j.get("wait_sec", 0.0)) for j in jlist) / 3600.0
             req_c = max((j["req_cores"] for j in jlist), default=0.0)
             req_m = max((j["req_mem_gb"] for j in jlist), default=0.0)
+            req_w = max((float(j.get("req_wall_sec", 0.0)) for j in jlist), default=0.0)
             c_den = _completed_cpu_den(jlist)
             job_peaks = [j["peak_mem_gb"] for j in jlist if j["peak_mem_gb"] > 0]
             max_m = max([*job_peaks, cmd_peak_name.get(name, 0.0)], default=0.0)
@@ -686,6 +719,8 @@ def build_reports(
                 "median_job_sec": round(med_s, 1) if med_s else "", "max_job_sec": round(max_s, 1) if max_s else "",
                 "straggler_ratio": f"{max_s / med_s:.2f}" if med_s > 0 and max_s > 0 else "",
                 "cgroup_max_rss_gb": round(cg_max, 2) if cg_max > 0 else "",
+                "req_wall_sec": round(req_w, 1) if req_w > 0 else "",
+                "wall_eff_pct": pct(max_s, req_w),
                 "_cpu_den": c_den,
             })
     tasks.sort(key=lambda r: (-float(r["worker_hours"]), str(r["name"])))
@@ -703,6 +738,7 @@ def build_reports(
         max_m = max([*(float(t["max_mem_gb"]) for t in sub), cmd_peak_stage.get(st, 0.0)], default=0.0)
         cg_max = max((float(t["cgroup_max_rss_gb"]) for t in sub if t["cgroup_max_rss_gb"]), default=0.0)
         max_s = max((float(t["max_job_sec"]) for t in sub if t["max_job_sec"]), default=0.0)
+        max_req_w = max((float(t["req_wall_sec"]) for t in sub if t["req_wall_sec"]), default=0.0)
         rows.append({
             "scope": "stage", "stage": st, "name": st, "n_jobs": sum(int(t["n_jobs"]) for t in sub),
             "wall_sec": round(w, 2) if w is not None else "", "wall_hm": fmt_hm(w),
@@ -713,6 +749,8 @@ def build_reports(
             "max_mem_gb": round(max_m, 2), "mem_eff_pct": pct(max_m, req_m),
             "median_job_sec": "", "max_job_sec": round(max_s, 1) if max_s else "", "straggler_ratio": "",
             "cgroup_max_rss_gb": round(cg_max, 2) if cg_max > 0 else "",
+            "req_wall_sec": round(max_req_w, 1) if max_req_w > 0 else "",
+            "wall_eff_pct": pct(max_s, max_req_w),
         })
 
     tot_w = wall_sec if wall_sec is not None else (max(log_total or 0.0, raw_total_run_time or 0.0) or None)
@@ -722,6 +760,7 @@ def build_reports(
     tot_rm = max((float(t["req_mem_gb"]) for t in tasks if t["req_mem_gb"]), default=0.0)
     tot_mm = max([*(float(t["max_mem_gb"]) for t in tasks), *cmd_peak_stage.values()], default=0.0)
     tot_cg = max((float(t["cgroup_max_rss_gb"]) for t in tasks if t["cgroup_max_rss_gb"]), default=0.0)
+    tot_req_w = max((float(t["req_wall_sec"]) for t in tasks if t["req_wall_sec"]), default=0.0)
     tot_wait_h = (
         round(sum(float(t["wait_hours"]) for t in tasks), 3)
         if (sacct_rows or not jobs_agg)
@@ -738,6 +777,8 @@ def build_reports(
         "max_mem_gb": round(tot_mm, 2), "mem_eff_pct": pct(tot_mm, tot_rm),
         "median_job_sec": "", "max_job_sec": "", "straggler_ratio": "",
         "cgroup_max_rss_gb": round(tot_cg, 2) if tot_cg > 0 else "",
+        "req_wall_sec": round(tot_req_w, 1) if tot_req_w > 0 else "",
+        "wall_eff_pct": "",
     })
 
     hotspots = sorted(
@@ -748,6 +789,11 @@ def build_reports(
             "req_mem_gb": round(r["req_mem_gb"], 2) if r["req_mem_gb"] else "",
             "peak_mem_gb": round(r["peak_mem_gb"], 2) if r["peak_mem_gb"] else "",
             "cgroup_rss_gb": round(r["cgroup_rss_gb"], 2) if r.get("cgroup_rss_gb") else "",
+            "req_wall_sec": round(float(r.get("req_wall_sec", 0.0)), 2) if r.get("req_wall_sec") else "",
+            "cpu_sec": round(float(r.get("cpu_sec", 0.0)), 2) if r.get("cpu_sec") else "",
+            "eff_threads": round(float(r["cpu_sec"]) / float(r["wall_sec"]), 2)
+            if (float(r.get("cpu_sec", 0.0)) > 0 and float(r.get("wall_sec", 0.0)) > 0) else "",
+            "wait_sec": round(float(r.get("wait_sec", 0.0)), 2) if r.get("wait_sec") else "",
         } for r in (cmds + jobs)],
         key=lambda r: (-float(r["wall_sec"]), str(r["name"])),
     )

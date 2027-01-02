@@ -947,6 +947,80 @@ class MinimalCactusTests(unittest.TestCase):
             # Head runner job 102 leaked via /scratch/tmp.102.user must NOT appear as a worker job row.
             self.assertNotIn("102", job_ids)
 
+    def test_requested_walltime_eff_threads_job_target_and_plot_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            leader_err = t / "cactus_toil.201.err"
+            leader_err.write_text(
+                "[2026-12-31T15:31:00+0100] [I] toil.leader: Issued job 'minigraph_map_one' kind-map/inst-1 v1 with job batch system ID: 173 and disk: 41.2 Gi, memory: 209.2 Gi, cores: 6, accelerators: [], preemptible: False, walltime: 00-03:03:04\n"
+                "[2026-12-31T15:31:02+0100] [I] toil.batchSystems.abstractGridEngineBatchSystem: Job minigraph_map_one with batch system ID 173 queued as job 27011666\n"
+                "[2026-12-31T18:22:55+0100] [I] toil.leader: Job ended: 'minigraph_map_one' kind-map/inst-1 v1\n"
+                "[2026-12-31T16:00:00+0100] [I] toil.leader: Issued job 'cactus_cons' kind-cons/inst-2 v1 with job batch system ID: 200 and disk: 50.0 Gi, memory: 600.0 Gi, cores: 32, accelerators: [], preemptible: False, walltime: 00-04:00:00\n"
+                "[2026-12-31T16:00:02+0100] [I] toil.batchSystems.abstractGridEngineBatchSystem: Job cactus_cons with batch system ID 200 queued as job 27012000\n"
+                "[2026-12-31T17:00:02+0100] [I] toil.leader: Job ended: 'cactus_cons' kind-cons/inst-2 v1\n",
+                encoding="utf-8",
+            )
+            cactus_log = t / "cactus_pangenome.log"
+            cactus_log.write_text(
+                '2026-12-31 16:55:00.000000: Successfully ran: "singularity exec -B /scratch/tmp.27012000.user/job:/mnt img.sif cactus_consolidated --x chrX.vg" in 3000.0 seconds and 42.0 Gi memory\n',
+                encoding="utf-8",
+            )
+            sacct_file = t / "sacct.parsable.tsv"
+            sacct_file.write_text(
+                "JobID|JobName|State|Submit|Start|Timelimit|ElapsedRaw|TotalCPU|ReqCPUS|ReqMem|MaxRSS\n"
+                "27011666|toil_job_173_minigraph_map_one|COMPLETED|2026-12-31T15:31:02|2026-12-31T15:31:42|03:04:00|10000|15:00:00|6|35702Mc|\n"
+                "27011666.batch|batch|COMPLETED|2026-12-31T15:31:42|2026-12-31T15:31:42||10000|15:00:00|6||59731876K\n"
+                "27012000|toil_job_200_cactus_cons|COMPLETED|2026-12-31T16:00:02|2026-12-31T16:01:02|04:00:00|3600|08:00:00|32|19200Mc|\n"
+                "27012000.batch|batch|COMPLETED|2026-12-31T16:01:02|2026-12-31T16:01:02||3600|08:00:00|32||61865984K\n",
+                encoding="utf-8",
+            )
+            out_tsv, hot_tsv = t / "step_timings.tsv", t / "command_hotspots.tsv"
+            subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "cactus_benchmark_report.py"),
+                    "--cactus-log", str(cactus_log),
+                    "--leader-err", str(leader_err),
+                    "--sacct", str(sacct_file),
+                    "-o", str(out_tsv),
+                    "--hotspots", str(hot_tsv),
+                ],
+                check=True,
+            )
+            with out_tsv.open("r", encoding="utf-8") as fin:
+                by_key = {(r["scope"], r["name"]): r for r in csv.DictReader(fin, delimiter="\t")}
+            with hot_tsv.open("r", encoding="utf-8") as fin:
+                hot_rows = list(csv.DictReader(fin, delimiter="\t"))
+
+            # Timelimit (03:04:00 = 11040.0s) overrides Toil's 00-03:03:04 (10984.0s).
+            map_job = next(r for r in hot_rows if r["kind"] == "job" and r["slurm_job_id"] == "27011666")
+            self.assertEqual(map_job["req_wall_sec"], "11040.0")
+            self.assertEqual(map_job["eff_threads"], "5.4")
+            self.assertEqual(map_job["wait_sec"], "40.0")
+            self.assertEqual(by_key[("task", "minigraph_map_one")]["req_wall_sec"], "11040.0")
+            self.assertEqual(by_key[("task", "minigraph_map_one")]["wall_eff_pct"], "90.6")
+
+            # Chromosome target propagated from command onto cactus_cons job row.
+            cons_job = next(r for r in hot_rows if r["kind"] == "job" and r["slurm_job_id"] == "27012000")
+            self.assertEqual(cons_job["target"], "chrX")
+            self.assertEqual(cons_job["eff_threads"], "8.0")
+            self.assertEqual(cons_job["req_wall_sec"], "14400.0")
+
+            # Pure-stdlib summary logic in plot_cactus_benchmark.py works without matplotlib.
+            plot_spec = importlib.util.spec_from_file_location("plot_cactus_benchmark_test", str(SCRIPTS_DIR / "plot_cactus_benchmark.py"))
+            assert plot_spec is not None and plot_spec.loader is not None
+            plot_mod = importlib.util.module_from_spec(plot_spec)
+            plot_spec.loader.exec_module(plot_mod)
+            stages, tasks, hotspots = plot_mod.load_benchmark_tables(out_tsv, hot_tsv)
+            summary = plot_mod.summarize_resource_efficiency(stages, tasks, hotspots)
+            self.assertAlmostEqual(summary["total_cpu_alloc"], (6 * 10000 + 32 * 3600) / 3600.0, places=2)
+            self.assertAlmostEqual(summary["total_cpu_used"], (15 * 3600 + 8 * 3600) / 3600.0, places=2)
+            self.assertEqual(summary["n_slurm_jobs"], 2)
+            plot_out = t / "plots"
+            plot_mod.write_summary_artifacts(plot_out, summary, "TestGraph")
+            self.assertTrue((plot_out / "resource_summary.tsv").exists())
+            self.assertTrue((plot_out / "issue_summary.md").exists())
+            self.assertIn("TestGraph", (plot_out / "issue_summary.md").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
