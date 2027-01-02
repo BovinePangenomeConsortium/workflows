@@ -319,6 +319,13 @@ def _build_placements_from_agp(
             comp_end = int(fields[7])
             orient = fields[8] if fields[8] in ("+", "-") else "+"
 
+            obj_span = obj_end - obj_start + 1
+            comp_span = comp_end - comp_start + 1
+            if obj_start < 1 or comp_start < 1 or obj_end < obj_start or comp_end < comp_start or obj_span != comp_span:
+                raise ValueError(
+                    f"{agp_path} line {line_num}: invalid AGP W span obj={obj_start}-{obj_end} ({obj_span} bp) vs comp={comp_start}-{comp_end} ({comp_span} bp)"
+                )
+
             if comp_id not in contig_locs:
                 raise ValueError(
                     f"{agp_path} line {line_num}: component '{comp_id}' missing from input FASTA"

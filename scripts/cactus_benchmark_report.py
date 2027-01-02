@@ -70,7 +70,7 @@ def sacct_mem_gb(raw: str | None, req_cpus: float = 0.0) -> float:
 
 
 def raw_mem_gb(val: float) -> float:
-    return 0.0 if val <= 0 else val / (1024.0**3 if val > 1e7 else 1024.0**2)
+    return 0.0 if val <= 0 else val / 1024.0**2
 
 
 def dur_sec(raw: str | None) -> float:
@@ -102,11 +102,11 @@ def median(vals: list[float]) -> float:
 def classify(name: str) -> str:
     low = name.lower()
     if any(k in low for k in ("sanitize", "check_unique", "checkunique", "preprocess", "mask", "contig_sizes", "unzip_gz", "faidx")): return "01_preprocess"
-    if any(k in low for k in ("rgfa_split", "rgfa-split", "rgfa_bin", "rgfa-bin", "kmer_bin", "graphmap_split", "chrom_split", "split_gfa", "paf_to_lastz")): return "04_graphmap_split"
-    if any(k in low for k in ("minigraph_map", "minigraph_workflow", "make_minigraph_fasta", "gfatools", "paf_filter", "filter_paf", "filter-paf", "gaffilter", "gaf2paf", "mzgaf2paf", "unalign", "extract_sv")) or ("graphmap" in low and "split" not in low and "join" not in low): return "03_graphmap"
-    if any(k in low for k in ("minigraph_construct", "export_minigraph", "sv_gfa", "last_train", "last-train", "mash")) or ("minigraph" in low and not any(k in low for k in ("map", "split", "join", "fasta"))): return "02_minigraph"
-    if any(k in low for k in ("consolidated", "cactus_cons", "make_batch_align", "cactus_align", "blast", "caf", "abpoa", "minipoa", "poa", "bar", "hal2vg", "hal_merge", "halappend", "hal2fasta", "cactus2hal", "kegalign", "lastz", "fastga")): return "05_cactus_align"
-    if any(k in low for k in ("graphmap_join", "vg_join", "join_vg", "clip", "vg_filter", "gfaffix", "unchop", "gbwt", "giraffe", "minimizer", "haplo", "gbz", "vg_zip", "index", "dist", "vcf", "bcftools", "tabix", "snarl", "deconstruct", "vg_", "pgrealign", "centrolign", "odgi", "panacus", "combine_chrom")): return "06_graphmap_join"
+    if any(k in low for k in ("rgfa_split", "rgfa-split", "rgfa_bin", "rgfa-bin", "kmer_bin", "graphmap_split", "chrom_split", "split_gfa", "paf_to_lastz", "split_fa_into_contigs", "prune_other_contigs", "separate_ref_contigs", "split_fas", "gather_fas", "export_split")): return "04_graphmap_split"
+    if any(k in low for k in ("minigraph_map", "minigraph_workflow", "make_minigraph_fasta", "gfatools", "paf_filter", "filter_paf", "filter-paf", "gaffilter", "gaf2paf", "mzgaf2paf", "unalign", "extract_sv", "extract_paf_from_gfa", "merge_pafs", "merge_junction_logs")) or ("graphmap" in low and "split" not in low and "join" not in low): return "03_graphmap"
+    if any(k in low for k in ("minigraph_construct", "export_minigraph", "sv_gfa", "last_train", "last-train", "mash", "zip_alleles", "minigraph_gfa_from_pansn")) or ("minigraph" in low and not any(k in low for k in ("map", "split", "join", "fasta"))): return "02_minigraph"
+    if any(k in low for k in ("consolidated", "cactus_cons", "make_batch_align", "cactus_align", "blast", "caf", "abpoa", "minipoa", "poa", "bar", "hal2vg", "hal_merge", "halappend", "hal2fasta", "cactus2hal", "kegalign", "lastz", "fastga", "prepare_cons_inputs", "export_hal", "export_vg", "export_align")): return "05_cactus_align"
+    if any(k in low for k in ("graphmap_join", "vg_join", "join_vg", "clip", "vg_filter", "gfaffix", "unchop", "gbwt", "giraffe", "minimizer", "haplo", "gbz", "vg_zip", "index", "dist", "vcf", "bcftools", "tabix", "snarl", "deconstruct", "vg_", "pgrealign", "centrolign", "odgi", "panacus", "combine_chrom", "merge_hal", "pangenome_exclusions", "path_coverage_job", "ref_gaps_job", "compute_exclusions", "cat_stats")): return "06_graphmap_join"
     return "07_other"
 
 
@@ -284,10 +284,16 @@ def _link_cmds_to_jobs(cmds: list[dict[str, Any]], jobs: list[dict[str, Any]]) -
                 c["stage"] = j["stage"]
 
 
+def _as_path_list(paths: Path | list[Path] | None) -> list[Path]:
+    if paths is None: return []
+    return list(paths) if isinstance(paths, (list, tuple)) else [paths]
+
+
 def parse_log_files(
-    log_path: Path | None, leader_err_path: Path | None = None
+    log_path: Path | None, leader_err_path: Path | list[Path] | None = None
 ) -> tuple[float | None, float | None, list[dict[str, Any]], list[dict[str, Any]]]:
-    default_tz = detect_default_tz(leader_err_path, log_path)
+    leader_paths = _as_path_list(leader_err_path)
+    default_tz = detect_default_tz(*leader_paths, log_path)
     all_lo = all_hi = None
     jobs: list[dict[str, Any]] = []; cmds: list[dict[str, Any]] = []
     active_by_instance: dict[str, dict[str, Any]] = {}
@@ -408,8 +414,10 @@ def parse_log_files(
             elif parse_cmds and (m := KB_MEM_RE.search(line)) and cmds and cmds[-1]["peak_mem_gb"] == 0.0:
                 cmds[-1]["peak_mem_gb"] = float(m.group(1)) / 1024.0**2
 
-    # Parse leader_err first so exact ISO+TZ timestamps populate job records before cactus_pangenome.log is merged.
-    process_file(leader_err_path, parse_cmds=(log_path is None or not log_path.exists()))
+    # Parse leader_err logs first so exact ISO+TZ timestamps populate job records before cactus_pangenome.log is merged.
+    parse_leader_cmds = log_path is None or not log_path.exists()
+    for lp in leader_paths:
+        process_file(lp, parse_cmds=parse_leader_cmds)
     process_file(log_path, parse_cmds=True)
     _link_cmds_to_jobs(cmds, jobs)
     return all_lo, all_hi, jobs, cmds
@@ -546,12 +554,13 @@ def build_reports(
     raw_path: Path | None,
     log_path: Path | None,
     wall_sec: float | None,
-    leader_err_path: Path | None = None,
+    leader_err_path: Path | list[Path] | None = None,
     sacct_arg: str | None = None,
     sacct_out: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    default_tz = detect_default_tz(leader_err_path, log_path)
-    all_lo, all_hi, jobs, cmds = parse_log_files(log_path, leader_err_path)
+    leader_paths = _as_path_list(leader_err_path)
+    default_tz = detect_default_tz(*leader_paths, log_path)
+    all_lo, all_hi, jobs, cmds = parse_log_files(log_path, leader_paths)
     known_slurm_ids = {j["slurm_job_id"] for j in jobs if j.get("slurm_job_id")} | {c["slurm_job_id"] for c in cmds if c.get("slurm_job_id")}
     sacct_rows = load_sacct(sacct_arg, known_slurm_ids, default_tz, sacct_out)
     if sacct_rows:
@@ -562,11 +571,17 @@ def build_reports(
     log_total = max(0.0, all_hi - all_lo) if all_lo is not None and all_hi is not None else None
 
     entries: dict[str, Any] = {}; jobs_agg: dict[str, Any] | None = None
+    raw_total_run_time: float | None = None
     if raw_path and raw_path.exists():
         data = json.loads(raw_path.read_text(encoding="utf-8"))
+        raw_total_run_time = float(data.get("total_run_time") or 0.0) or None
         if isinstance(data.get("job_types"), dict): entries.update(data["job_types"])
         entries.update({k: v for k, v in data.items() if k != "job_types" and isinstance(v, dict) and ("total_time" in v or "total_number" in v)})
         jobs_agg = entries.pop("jobs", None); entries.pop("worker", None)
+        if (jobs_agg is not None and float(jobs_agg.get("total_number") or 0) <= 0) or not any(
+            float(v.get("total_number") or 0) > 0 for v in entries.values()
+        ):
+            entries = {}; jobs_agg = None
 
     jobs_by_name: dict[str, list[dict[str, Any]]] = {}
     for j in jobs: jobs_by_name.setdefault(j["name"], []).append(j)
@@ -585,25 +600,35 @@ def build_reports(
 
     tasks: list[dict[str, Any]] = []
     if entries:
+        short_counts: dict[str, int] = {}
+        for k in entries:
+            sk = k.rsplit(".", 1)[-1]
+            short_counts[sk] = short_counts.get(sk, 0) + 1
         for name, info in entries.items():
-            matched = jobs_by_name.get(name, [])
-            req_c = max((j["req_cores"] for j in matched), default=0.0)
+            short_name = name.rsplit(".", 1)[-1]
+            display_name = short_name if short_counts[short_name] == 1 else name
+            matched = jobs_by_name.get(name) or jobs_by_name.get(short_name, [])
+            req_c = max((j["req_cores"] for j in matched), default=0.0) or float(info.get("max_cores") or info.get("median_cores") or 0.0)
             req_m = max((j["req_mem_gb"] for j in matched), default=0.0)
             wh = float(info.get("total_time") or 0.0) / 3600.0
             raw_ch = float(info.get("total_clock") or 0.0) / 3600.0
             if raw_ch > 0.0:
-                ch = raw_ch; c_den = wh * req_c
+                avg_c = float(info.get("average_cores") or req_c)
+                ch = raw_ch; c_den = wh * avg_c
             else:
                 ch = sum(float(j.get("cpu_sec", 0.0)) for j in matched) / 3600.0 if matched else 0.0
                 c_den = _completed_cpu_den(matched)
-            wait_h = float(info.get("total_wait") or 0.0) / 3600.0
-            if wait_h == 0.0 and matched: wait_h = sum(float(j.get("wait_sec", 0.0)) for j in matched) / 3600.0
+            if sacct_rows or any(float(j.get("wait_sec", 0.0)) > 0 for j in matched):
+                wait_h = sum(float(j.get("wait_sec", 0.0)) for j in matched) / 3600.0
+            else:
+                wait_h = float(info.get("total_wait") or 0.0) / 3600.0
             job_peak = max((j["peak_mem_gb"] for j in matched), default=0.0)
-            max_m = max(raw_mem_gb(float(info.get("max_memory") or 0.0)), cmd_peak_name.get(name, 0.0), job_peak)
+            cmd_peak = max(cmd_peak_name.get(name, 0.0), cmd_peak_name.get(short_name, 0.0))
+            max_m = max(raw_mem_gb(float(info.get("max_memory") or 0.0)), cmd_peak, job_peak)
             cg_max = max((float(j.get("cgroup_rss_gb", 0.0)) for j in matched), default=0.0)
             med_s, max_s = float(info.get("median_time") or 0.0), float(info.get("max_time") or 0.0)
             tasks.append({
-                "scope": "task", "stage": classify(name), "name": name, "n_jobs": int(round(float(info.get("total_number") or 0))),
+                "scope": "task", "stage": classify(name), "name": display_name, "n_jobs": int(round(float(info.get("total_number") or 0))),
                 "wall_sec": "", "wall_hm": "NA", "worker_hours": round(wh, 3), "cpu_hours": round(ch, 3),
                 "req_cores": round(req_c, 1) if req_c else "", "cpu_eff_pct": pct(ch, c_den),
                 "wait_hours": round(wait_h, 3), "req_mem_gb": round(req_m, 2) if req_m else "",
@@ -666,23 +691,25 @@ def build_reports(
             "cgroup_max_rss_gb": round(cg_max, 2) if cg_max > 0 else "",
         })
 
-    tot_w = wall_sec if wall_sec is not None else log_total
+    tot_w = wall_sec if wall_sec is not None else (max(log_total or 0.0, raw_total_run_time or 0.0) or None)
     tot_wh = float(jobs_agg.get("total_time") or 0.0) / 3600.0 if jobs_agg else sum(float(t["worker_hours"]) for t in tasks)
     tot_ch = float(jobs_agg.get("total_clock") or 0.0) / 3600.0 if jobs_agg else sum(float(t["cpu_hours"]) for t in tasks)
-    if jobs_agg and float(jobs_agg.get("total_clock") or 0.0) > 0:
-        tot_den = sum(float(t["worker_hours"]) * float(t["req_cores"]) for t in tasks if t["req_cores"])
-    else:
-        tot_den = sum(float(t["_cpu_den"]) for t in tasks)
+    tot_den = sum(float(t["_cpu_den"]) for t in tasks)
     tot_rm = max((float(t["req_mem_gb"]) for t in tasks if t["req_mem_gb"]), default=0.0)
     tot_mm = max([*(float(t["max_mem_gb"]) for t in tasks), *cmd_peak_stage.values()], default=0.0)
     tot_cg = max((float(t["cgroup_max_rss_gb"]) for t in tasks if t["cgroup_max_rss_gb"]), default=0.0)
+    tot_wait_h = (
+        round(sum(float(t["wait_hours"]) for t in tasks), 3)
+        if (sacct_rows or not jobs_agg)
+        else round(float(jobs_agg.get("total_wait") or 0.0) / 3600.0, 3)
+    )
     rows.append({
         "scope": "stage", "stage": "TOTAL", "name": "TOTAL",
         "n_jobs": int(round(float(jobs_agg.get("total_number") or 0))) if jobs_agg else sum(int(t["n_jobs"]) for t in tasks),
         "wall_sec": round(tot_w, 2) if tot_w is not None else "", "wall_hm": fmt_hm(tot_w),
         "worker_hours": round(tot_wh, 3), "cpu_hours": round(tot_ch, 3),
         "req_cores": "", "cpu_eff_pct": pct(tot_ch, tot_den),
-        "wait_hours": round(float(jobs_agg.get("total_wait") or 0.0) / 3600.0, 3) if jobs_agg else round(sum(float(t["wait_hours"]) for t in tasks), 3),
+        "wait_hours": tot_wait_h,
         "req_mem_gb": round(tot_rm, 2) if tot_rm else "", "median_mem_gb": "",
         "max_mem_gb": round(tot_mm, 2), "mem_eff_pct": pct(tot_mm, tot_rm),
         "median_job_sec": "", "max_job_sec": "", "straggler_ratio": "",
@@ -711,18 +738,18 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Extract Cactus/Toil weakspot telemetry (post-run or mid-run).")
     p.add_argument("toil_raw_pos", nargs="?", type=Path); p.add_argument("cactus_log_pos", nargs="?", type=Path)
     p.add_argument("--toil-raw", type=Path); p.add_argument("--cactus-log", type=Path)
-    p.add_argument("--leader-err", type=Path)
+    p.add_argument("--leader-err", type=Path, action="append", default=[])
     p.add_argument("--sacct", help="Path to sacct --parsable2 output, or 'auto' to query SLURM sacct for known job IDs.")
     p.add_argument("--sacct-out", type=Path, help="Optional path to save queried sacct --parsable2 output when --sacct auto.")
     p.add_argument("--wall-sec", type=float); p.add_argument("-o", "--output", type=Path); p.add_argument("--hotspots", type=Path)
     a = p.parse_args(argv); raw_p, log_p = a.toil_raw or a.toil_raw_pos, a.cactus_log or a.cactus_log_pos
-    if raw_p is None and log_p is None and a.leader_err is None and not a.sacct:
+    if raw_p is None and log_p is None and not a.leader_err and not a.sacct:
         p.error("Provide toil_stats.raw.json, --cactus-log, --leader-err, and/or --sacct")
     stage_rows, hotspots = build_reports(raw_p, log_p, a.wall_sec, a.leader_err, a.sacct, a.sacct_out)
     text = _fmt_tsv(STAGE_COLS, stage_rows)
     if a.output: a.output.parent.mkdir(parents=True, exist_ok=True); a.output.write_text(text, encoding="utf-8")
     else: sys.stdout.write(text)
-    hp_out = a.hotspots or (a.output.parent / "command_hotspots.tsv" if a.output else None)
+    hp_out = a.hotspots or (a.output.parent / "command_hotspots.tsv" if (a.output and str(a.output) != "/dev/stdout") else None)
     if hp_out: hp_out.parent.mkdir(parents=True, exist_ok=True); hp_out.write_text(_fmt_tsv(HOT_COLS, hotspots), encoding="utf-8")
     return 0
 

@@ -170,7 +170,13 @@ if [[ "${BATCH_SYSTEM}" != "single_machine" && "${BATCH_SYSTEM}" != "singleMachi
   if [[ " $* " != *" --indexCores "* && " $* " != *" --indexCores="* ]]; then CMD+=(--indexCores "${INDEX_CORES}"); fi
   if [[ -n "${MAP_CORES}" && " $* " != *" --mapCores "* && " $* " != *" --mapCores="* ]]; then CMD+=(--mapCores "${MAP_CORES}"); fi
 fi
-if [[ -e "${JOBSTORE}/rootJobStoreID" ]]; then CMD+=(--restart); fi
+IS_RESTART=0
+if [[ " $* " == *" --restart "* ]]; then
+  IS_RESTART=1
+elif [[ -e "${JOBSTORE}/rootJobStoreID" || -e "${JOBSTORE}/shared/rootJobStoreID" ]]; then
+  CMD+=(--restart)
+  IS_RESTART=1
+fi
 if [[ $# -gt 0 ]]; then CMD+=("$@"); fi
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
@@ -200,7 +206,13 @@ for mod, attr in (("cactus", "__file__"), ("cactus.shared.version", "cactus_comm
     fi
   done
   printf 'cmd='; printf ' %q' "${CMD[@]}"; echo
-} > "${PROVENANCE}"
+} > "${PROVENANCE}.tmp.$$"
+if [[ "${IS_RESTART}" -eq 1 && -f "${PROVENANCE}" ]]; then
+  { echo "--- restart ---"; cat "${PROVENANCE}.tmp.$$"; } >> "${PROVENANCE}"
+  rm -f "${PROVENANCE}.tmp.$$"
+else
+  mv -f "${PROVENANCE}.tmp.$$" "${PROVENANCE}"
+fi
 
 T0="$(python3 -c 'import time; print("%.3f" % time.time())')"
 finalize() {
@@ -213,10 +225,26 @@ finalize() {
     toil stats "${JOBSTORE}" > "${OUT_DIR}/logs/toil_stats.txt" 2>/dev/null || true
     toil stats --raw "${JOBSTORE}" > "${RAW_STATS}" 2>/dev/null || true
   fi
-  local report_args=(--toil-raw "${RAW_STATS}" --cactus-log "${LOG}" --wall-sec "${wall}" -o "${TIMINGS_TSV}" --hotspots "${HOTSPOTS_TSV}")
-  if [[ -n "${SLURM_JOB_ID:-}" && -f "analyses/cactus/logs/cactus_toil.${SLURM_JOB_ID}.err" ]]; then
-    report_args+=(--leader-err "analyses/cactus/logs/cactus_toil.${SLURM_JOB_ID}.err")
+  local report_args=(--toil-raw "${RAW_STATS}" --cactus-log "${LOG}" -o "${TIMINGS_TSV}" --hotspots "${HOTSPOTS_TSV}")
+  if [[ "${IS_RESTART}" -eq 0 ]]; then
+    report_args+=(--wall-sec "${wall}")
   fi
+  local seen_ids="" _sid=""
+  if [[ -f "${PROVENANCE}" ]]; then
+    while IFS= read -r _sid; do
+      if [[ -n "${_sid}" && "${_sid}" != "local" && " ${seen_ids} " != *" ${_sid} "* ]]; then
+        seen_ids="${seen_ids:+${seen_ids} }${_sid}"
+      fi
+    done < <(sed -n 's/.*slurm_job_id=\([^[:space:]]*\).*/\1/p' "${PROVENANCE}")
+  fi
+  if [[ -n "${SLURM_JOB_ID:-}" && " ${seen_ids} " != *" ${SLURM_JOB_ID} "* ]]; then
+    seen_ids="${seen_ids:+${seen_ids} }${SLURM_JOB_ID}"
+  fi
+  for _sid in ${seen_ids}; do
+    if [[ -f "analyses/cactus/logs/cactus_toil.${_sid}.err" ]]; then
+      report_args+=(--leader-err "analyses/cactus/logs/cactus_toil.${_sid}.err")
+    fi
+  done
   if [[ "${BATCH_SYSTEM}" == "slurm" ]] && command -v sacct >/dev/null 2>&1; then
     report_args+=(--sacct auto --sacct-out "${OUT_DIR}/logs/sacct.parsable.tsv")
   fi

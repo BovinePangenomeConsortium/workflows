@@ -182,6 +182,17 @@ class MinimalCactusTests(unittest.TestCase):
                     self.assertNotIn("-t 2880", res2.stdout)
                     self.assertIn("--restart", res2.stdout)
 
+            with self.subTest(toil9_shared_restart="rootJobStoreID_in_shared"):
+                js9 = t / "js9"
+                (js9 / "shared").mkdir(parents=True)
+                (js9 / "shared" / "rootJobStoreID").write_text("id9\n", encoding="utf-8")
+                res9 = subprocess.run(
+                    ["bash", str(launcher), "Bovina"],
+                    env={**env, "JOBSTORE": str(js9)},
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertIn("--restart", res9.stdout)
+
             with self.subTest(container="custom_master_docker"):
                 c_env = {k: v for k, v in env.items() if k not in {"BINARIES_MODE", "CACTUS_DOCKER_ORG", "CACTUS_DOCKER_TAG", "SINGULARITY_CACHEDIR", "APPTAINER_CACHEDIR"}}
                 c_env["CACTUS_IMAGE"] = "ghcr.io/bpc/cactus:master-deadbeef"
@@ -213,8 +224,8 @@ class MinimalCactusTests(unittest.TestCase):
             raw_json.write_text(
                 json.dumps({
                     "jobs": {"total_number": 4, "total_time": 6000.0, "total_clock": 48000.0, "total_wait": 600.0, "max_memory": 2000000},
-                    "cactus_consolidated": {"total_number": 2, "total_time": 4200.0, "median_time": 600.0, "max_time": 3600.0, "total_clock": 33600.0, "total_wait": 300.0, "median_memory": 21474836480, "max_memory": 42949672960},
-                    "vg_gbwt": {"total_number": 1, "total_time": 1200.0, "median_time": 1200.0, "max_time": 1200.0, "total_clock": 9600.0, "total_wait": 200.0, "median_memory": 17179869184, "max_memory": 34359738368},
+                    "cactus_consolidated": {"total_number": 2, "total_time": 4200.0, "median_time": 600.0, "max_time": 3600.0, "total_clock": 33600.0, "total_wait": 300.0, "median_memory": 20971520, "max_memory": 41943040},
+                    "vg_gbwt": {"total_number": 1, "total_time": 1200.0, "median_time": 1200.0, "max_time": 1200.0, "total_clock": 9600.0, "total_wait": 200.0, "median_memory": 16777216, "max_memory": 33554432},
                     "vg_deconstruct": {"total_number": 1, "total_time": 600.0, "median_time": 600.0, "max_time": 600.0, "total_clock": 4800.0, "total_wait": 100.0, "median_memory": 1048576, "max_memory": 2097152},
                 }),
                 encoding="utf-8",
@@ -600,6 +611,115 @@ class MinimalCactusTests(unittest.TestCase):
             self.assertEqual(map_task["cpu_hours"], "34.975")
             self.assertEqual(map_task["cpu_eff_pct"], "98.6")
             self.assertEqual(map_task["cgroup_max_rss_gb"], "56.96")
+
+    def test_toil9_raw_json_kib_multi_leader_restart_and_zero_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            raw_json = t / "toil_stats.raw.json"
+            raw_json.write_text(
+                json.dumps({
+                    "total_run_time": 110922.69,
+                    "jobs": {"total_number": 2.0, "total_time": 7201.0, "total_clock": 14400.5, "total_wait": 360000.0, "max_memory": 163318772.0},
+                    "job_types": {
+                        "JobFunctionWrappingJob.cactus.refmap.cactus_graphmap_join.make_vg_indexes": {
+                            "total_number": 1.0,
+                            "total_time": 7200.0,
+                            "median_time": 7200.0,
+                            "max_time": 7200.0,
+                            "total_clock": 14400.0,
+                            "total_wait": 360000.0,
+                            "median_memory": 134867796.0,
+                            "max_memory": 163318772.0,
+                            "average_cores": 19.6,
+                            "max_cores": 32.0,
+                        },
+                        "Job": {
+                            "total_number": 1.0,
+                            "total_time": 1.0,
+                            "median_time": 1.0,
+                            "max_time": 1.0,
+                            "total_clock": 0.5,
+                            "total_wait": 0.5,
+                            "median_memory": 145696.0,
+                            "max_memory": 200000.0,
+                            "average_cores": 1.0,
+                            "max_cores": 1.0,
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+            leader1 = t / "cactus_toil.101.err"
+            leader1.write_text(
+                "[2026-12-31T10:00:00+0100] [I] toil.leader: Issued job 'make_vg_indexes' kind-make_vg_indexes/instance-aaa v1 with job batch system ID: 1 and disk: 100.0 Gi, memory: 188.6 Gi, cores: 32\n"
+                "[2026-12-31T10:00:01+0100] [I] toil.batchSystems.abstractGridEngineBatchSystem: Job make_vg_indexes with batch system ID 1 queued as job 900101\n"
+                "[2026-12-31T12:00:00+0100] [I] toil.leader: Job ended: 'make_vg_indexes' kind-make_vg_indexes/instance-aaa v1\n",
+                encoding="utf-8",
+            )
+            leader2 = t / "cactus_toil.102.err"
+            leader2.write_text(
+                "[2027-01-01T10:00:00+0100] [I] toil.leader: Issued job 'path_coverage_job' kind-path_coverage_job/instance-bbb v1 with job batch system ID: 2 and disk: 10.0 Gi, memory: 8.0 Gi, cores: 1\n"
+                "[2027-01-01T10:00:01+0100] [I] toil.batchSystems.abstractGridEngineBatchSystem: Job path_coverage_job with batch system ID 2 queued as job 900102\n"
+                "[2027-01-01T10:01:00+0100] [I] toil.leader: Job ended: 'path_coverage_job' kind-path_coverage_job/instance-bbb v1\n",
+                encoding="utf-8",
+            )
+            sacct_file = t / "sacct.parsable.tsv"
+            sacct_file.write_text(
+                "JobID|JobName|State|Submit|Start|ElapsedRaw|TotalCPU|ReqCPUS|ReqMem|MaxRSS\n"
+                "900101|toil_job_1_make_vg_indexes|COMPLETED|2026-12-31T10:00:01|2026-12-31T10:01:01|7200|04:00:00|32|6035Mc|\n"
+                "900101.batch|batch|COMPLETED|2026-12-31T10:01:01|2026-12-31T10:01:01|7200|04:00:00|32||162625536K\n"
+                "900102|toil_job_2_path_coverage_job|COMPLETED|2027-01-01T10:00:01|2027-01-01T10:00:11|50|00:00:45|1|8192Mc|\n"
+                "900102.batch|batch|COMPLETED|2027-01-01T10:00:11|2027-01-01T10:00:11|50|00:00:45|1||4194304K\n",
+                encoding="utf-8",
+            )
+            out_tsv = t / "step_timings.tsv"
+            hot_tsv = t / "hotspots.tsv"
+            subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "cactus_benchmark_report.py"),
+                    "--toil-raw", str(raw_json),
+                    "--leader-err", str(leader1),
+                    "--leader-err", str(leader2),
+                    "--sacct", str(sacct_file),
+                    "-o", str(out_tsv),
+                    "--hotspots", str(hot_tsv),
+                ],
+                check=True,
+            )
+            with out_tsv.open("r", encoding="utf-8") as fin:
+                by_key = {(r["scope"], r["name"]): r for r in csv.DictReader(fin, delimiter="\t")}
+            idx = by_key[("task", "make_vg_indexes")]
+            self.assertEqual(idx["stage"], "06_graphmap_join")
+            self.assertEqual(idx["max_mem_gb"], "155.75")
+            self.assertEqual(idx["cpu_eff_pct"], "10.2")
+            self.assertEqual(idx["wait_hours"], "0.017")
+            self.assertEqual(by_key[("task", "Job")]["cpu_eff_pct"], "50.0")
+            self.assertEqual(by_key[("stage", "TOTAL")]["wait_hours"], "0.017")
+            self.assertEqual(by_key[("stage", "TOTAL")]["wall_sec"], "110922.69")
+
+            # Zeroed mid-run toil_stats.raw.json falls back cleanly to leader logs + sacct.
+            zero_json = t / "zero.json"
+            zero_json.write_text(
+                json.dumps({"total_run_time": 10.0, "jobs": {"total_number": 0.0}, "job_types": {}}),
+                encoding="utf-8",
+            )
+            out_zero = t / "zero_timings.tsv"
+            subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "cactus_benchmark_report.py"),
+                    "--toil-raw", str(zero_json),
+                    "--leader-err", str(leader1),
+                    "--leader-err", str(leader2),
+                    "--sacct", str(sacct_file),
+                    "-o", str(out_zero),
+                    "--hotspots", str(hot_tsv),
+                ],
+                check=True,
+            )
+            with out_zero.open("r", encoding="utf-8") as fin:
+                z_by_key = {(r["scope"], r["name"]): r for r in csv.DictReader(fin, delimiter="\t")}
+            self.assertEqual(z_by_key[("stage", "TOTAL")]["n_jobs"], "2")
+            self.assertIn(("task", "path_coverage_job"), z_by_key)
 
 
 if __name__ == "__main__":
