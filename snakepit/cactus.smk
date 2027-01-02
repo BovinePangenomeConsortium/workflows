@@ -137,6 +137,7 @@ rule cactus_make_seqfile:
         metadata=config["metadata"],
     output:
         seqfile="analyses/cactus/{graph}/seqfile.tsv",
+        seqfile_input="analyses/cactus/{graph}/seqfile.input.tsv",
     localrule: True
     run:
         ref_rec = resolve_reference_record()
@@ -158,20 +159,42 @@ rule cactus_make_seqfile:
             set(ALL_CHROMOSOME),
         )
 
-        with open(seqfile_path, "w", encoding="utf-8") as fout:
-            fout.write(f"{ref_seq_name}\t{prepared_ref_fa}\n")
-            for sample in determine_pangenome_samples(wildcards):
-                rec = manifest_records[sample]
-                if ref_rec is not None and rec.sample == ref_rec.sample:
-                    continue
-                fout.write(
-                    f"{rec.animal_id}#{rec.haplotype}\t{resolve_assembly_fasta(rec.sample).resolve()}\n"
-                )
+        lines = [f"{ref_seq_name}\t{prepared_ref_fa}\n"]
+        for sample in determine_pangenome_samples(wildcards):
+            rec = manifest_records[sample]
+            if ref_rec is not None and rec.sample == ref_rec.sample:
+                continue
+            lines.append(
+                f"{rec.animal_id}#{rec.haplotype}\t{resolve_assembly_fasta(rec.sample).resolve()}\n"
+            )
+        body = "".join(lines)
+        seqfile_path.write_text(body, encoding="utf-8")
+        Path(output.seqfile_input).write_text(body, encoding="utf-8")
 
 
+rule cactus_preflight_qc:
+    input:
+        seqfile=rules.cactus_make_seqfile.output["seqfile_input"],
+        fastas=_cactus_sample_inputs,
+    output:
+        report="analyses/cactus/{graph}/preflight_qc.tsv",
+    params:
+        qc_script=workflow.source_path("../scripts/cactus_preflight_qc.py"),
+        ref_id=lambda wildcards: _cactus_ref_seq_name(),
+        ref_contigs=" ".join(ALL_CHROMOSOME),
+    localrule: True
+    shell:
+        """
+python3 {params.qc_script} {input.seqfile} --reference "{params.ref_id}" --ref-contigs {params.ref_contigs} --out {output.report}
+        """
+
+
+# Recommended on HPC: run `snakemake ... cactus_prepare`, then submit directly with
+# `sbatch scripts/run_cactus_pangenome_toil.sh <GRAPH>` to avoid nesting Toil inside Snakemake.
 rule cactus_pangenome:
     input:
         seqfile=rules.cactus_make_seqfile.output["seqfile"],
+        qc=rules.cactus_preflight_qc.output["report"],
         fastas=_cactus_sample_inputs,
     output:
         gbz="analyses/cactus/{graph}/graph.gbz",
@@ -185,7 +208,7 @@ rule cactus_pangenome:
         launcher=workflow.source_path("../scripts/run_cactus_pangenome_toil.sh"),
         ref_id=lambda wildcards: _cactus_ref_seq_name(),
         ref_contigs=" ".join(ALL_CHROMOSOME),
-    threads: 2
+    threads: 16
     resources:
         mem_mb_per_cpu=4000,
         runtime="120h",

@@ -231,7 +231,14 @@ def minigraph_target_outputs():
 
 def cactus_prepare_target_outputs():
     graphs = _resolve_workflow_graphs("cactus", ("Bovina", "Bovinae", "BosTaurus_n1", "All"))
-    return [f"analyses/cactus/{g}/seqfile.tsv" for g in graphs]
+    return [
+        p
+        for g in graphs
+        for p in (
+            f"analyses/cactus/{g}/seqfile.tsv",
+            f"analyses/cactus/{g}/preflight_qc.tsv",
+        )
+    ]
 
 
 def cactus_target_outputs():

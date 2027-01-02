@@ -41,7 +41,9 @@ class MinimalCactusTests(unittest.TestCase):
             self.assertTrue(bool(p.stat().st_mode & stat.S_IXUSR), msg=f"Not executable: {p}")
 
         text = launcher.read_text(encoding="utf-8")
+        self.assertIn("#SBATCH --cpus-per-task=16", text)
         self.assertIn("#SBATCH --mem-per-cpu=4000", text)
+        self.assertIn("#SBATCH --tmp=128000", text)
         self.assertNotIn("--mem=", text)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -69,6 +71,8 @@ class MinimalCactusTests(unittest.TestCase):
                 ["bash", str(launcher), "Bovina", "--consCores", "32"],
                 env=env, capture_output=True, text=True, check=True,
             )
+            self.assertIn("RUN_MODE=all\n", res.stdout)
+            self.assertIn("KEEP_JOBSTORE=1\n", res.stdout)
             self.assertIn("TOIL_SLURM_ARGS=-A myacct -p long\n", res.stdout)
             self.assertNotIn("-t 2880", res.stdout)
             self.assertNotIn("--workDir", res.stdout)
@@ -80,11 +84,24 @@ class MinimalCactusTests(unittest.TestCase):
             self.assertIn("--maxLogFileSize 50000000", res.stdout)
             self.assertIn("--writeLogsFromAllJobs", res.stdout)
             self.assertIn("--slurmMemPerCpu", res.stdout)
+            self.assertRegex(res.stdout, r"--slurmTimeBuckets 4h\\?,24h\\?,120h")
+            self.assertIn("--slurmAllocateScratch True", res.stdout)
+            self.assertIn("--slurmMaxScratch 800Gi", res.stdout)
+            self.assertIn("--slurmLocalSmallJobs True", res.stdout)
+            self.assertIn("--maxLocalJobs 14", res.stdout)
+            self.assertIn("--maxJobs 180", res.stdout)
+            self.assertIn("--maxMemory 450Gi", res.stdout)
+            self.assertIn("--indexMemory 350Gi", res.stdout)
+            self.assertIn("--mgMemory 120Gi", res.stdout)
+            self.assertIn("--maxWalltime 432000", res.stdout)
             self.assertIn("--stats", res.stdout)
             self.assertNotIn("--realTimeLogging", res.stdout)
+            self.assertIn("--gbz clip filter", res.stdout)
+            self.assertNotIn(" --gfa ", res.stdout)
             self.assertIn("--snarlStats --chrom-vg clip", res.stdout)
             self.assertIn("--mgCores 16", res.stdout)
-            self.assertIn("--indexCores 32", res.stdout)
+            self.assertIn("--indexCores 16", res.stdout)
+            self.assertIn("--mapCores 12", res.stdout)
             self.assertEqual(res.stdout.count("--consCores"), 1)
             self.assertIn("--consCores 32", res.stdout)
             self.assertNotIn("--hal", res.stdout)
@@ -94,6 +111,15 @@ class MinimalCactusTests(unittest.TestCase):
                 no_js_env = {k: v for k, v in env.items() if k != "JOBSTORE"}
                 res_js = subprocess.run(["bash", str(launcher), "Bovina"], env=no_js_env, capture_output=True, text=True, check=True)
                 self.assertIn(f"cactus-pangenome {out_dir / 'jobstore'} ", res_js.stdout)
+
+            with self.subTest(smaller_graph_defaults_and_slurm_account="BosTaurus_n1"):
+                acct_env = {k: v for k, v in env.items() if k != "TOIL_SLURM_ARGS"}
+                acct_env["SLURM_ACCOUNT"] = "ls_pausch"
+                res_bt = subprocess.run(["bash", str(launcher), "BosTaurus_n1"], env=acct_env, capture_output=True, text=True, check=True)
+                self.assertIn("TOIL_SLURM_ARGS=-A ls_pausch\n", res_bt.stdout)
+                self.assertIn("KEEP_JOBSTORE=0\n", res_bt.stdout)
+                self.assertIn("--maxMemory 235Gi", res_bt.stdout)
+                self.assertNotIn("--indexMemory", res_bt.stdout)
 
             with self.subTest(toil9_bool_write_logs="explicit_true_large_help"):
                 mock_bin = t / "mock_help_bin"
@@ -105,6 +131,11 @@ class MinimalCactusTests(unittest.TestCase):
                     "cat <<'EOF'\n"
                     "  --writeLogsFromAllJobs BOOL\n"
                     "  --slurmMemPerCpu\n"
+                    "  --slurmTimeBuckets SLURM_TIME_BUCKETS\n"
+                    "  --slurmAllocateScratch SLURM_ALLOCATE_SCRATCH\n"
+                    "  --slurmMaxScratch SLURM_MAX_SCRATCH\n"
+                    "  --slurmLocalSmallJobs SLURM_LOCAL_SMALL_JOBS\n"
+                    "  --maxWalltime MAXWALLTIME\n"
                     "  --containerImage CONTAINERIMAGE\n"
                     f"{padding}"
                     "EOF\n",
@@ -117,7 +148,11 @@ class MinimalCactusTests(unittest.TestCase):
                 res_h = subprocess.run(["bash", str(launcher), "Bovina"], env=help_env, capture_output=True, text=True, check=True)
                 self.assertIn("--writeLogsFromAllJobs True", res_h.stdout)
                 self.assertIn("--slurmMemPerCpu", res_h.stdout)
+                self.assertRegex(res_h.stdout, r"--slurmTimeBuckets 4h\\?,24h\\?,120h")
+                self.assertIn("--slurmAllocateScratch True", res_h.stdout)
+                self.assertIn("--slurmLocalSmallJobs True", res_h.stdout)
                 self.assertIn(f"--containerImage {sif_help}", res_h.stdout)
+                self.assertIn("SINGULARITY_CACHEDIR=/scratch/tmp.999999.user/singularity_cache\n", res_h.stdout)
 
             with self.subTest(slurm_time_min="opt_in"):
                 res_t = subprocess.run(
@@ -149,16 +184,19 @@ class MinimalCactusTests(unittest.TestCase):
                 res_auto = subprocess.run(["bash", str(launcher), "Bovina"], env=auto_env, capture_output=True, text=True, check=True)
                 self.assertIn("--reference 85D7A68E#0", res_auto.stdout)
                 self.assertIn("--mgCores 16", res_auto.stdout)
-                self.assertIn("--consCores 32", res_auto.stdout)
-                self.assertIn("--indexCores 32", res_auto.stdout)
+                self.assertIn("--consCores 16", res_auto.stdout)
+                self.assertIn("--indexCores 16", res_auto.stdout)
+                self.assertIn("--mapCores 12", res_auto.stdout)
 
             root = ET.parse(out_dir / "cactus_config.xml").getroot()
-            gm, gms = root.find(".//graphmap"), root.find(".//graphmap_split")
-            assert gm is not None and gms is not None
+            gm, gms, cons_xml = root.find(".//graphmap"), root.find(".//graphmap_split"), root.find(".//consolidated")
+            assert gm is not None and gms is not None and cons_xml is not None
             self.assertEqual(gm.attrib["minigraphSortInput"], "mash")
             self.assertEqual(gm.attrib["dotHaplotypes"], "0")
             self.assertEqual(gm.attrib["PAFDivergentStretchFilter"], "0")
             self.assertEqual(gm.attrib["collapse"], "none")
+            self.assertEqual(gm.attrib["minigraphMapBatchCores"], "16")
+            self.assertEqual(cons_xml.attrib["memory_coefficient_gb"], "45")
             self.assertIn("--ggs-cnv", gm.attrib["minigraphConstructOptions"])
             self.assertIn("--ggs-ends", gm.attrib["minigraphConstructOptions"])
             self.assertIn("-j 0.10", gm.attrib["minigraphConstructOptions"])
@@ -720,6 +758,194 @@ class MinimalCactusTests(unittest.TestCase):
                 z_by_key = {(r["scope"], r["name"]): r for r in csv.DictReader(fin, delimiter="\t")}
             self.assertEqual(z_by_key[("stage", "TOTAL")]["n_jobs"], "2")
             self.assertIn(("task", "path_coverage_job"), z_by_key)
+
+    def test_preflight_qc_checks(self) -> None:
+        qc_script = SCRIPTS_DIR / "cactus_preflight_qc.py"
+        self.assertTrue(bool(qc_script.stat().st_mode & stat.S_IXUSR))
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ref = t / "ref.fa.gz"
+            with gzip.open(ref, "wt", encoding="utf-8") as f:
+                f.write(">85D7A68E#0#1\nACGTACGT\n>85D7A68E#0#2\nGGGG\n")
+            q1 = t / "q1.fa.gz"
+            with gzip.open(q1, "wt", encoding="utf-8") as f:
+                f.write(">AAAA#1#1:1-4\nACGT\n>AAAA#1#2\nTT\n")
+            q1_fai = Path(f"{q1}.fai")
+            q1_fai.write_text("AAAA#1#1:1-4\t4\t1\t4\t5\nAAAA#1#2\t2\t10\t2\t3\n", encoding="utf-8")
+            seq = t / "seqfile.tsv"
+            seq.write_text(f"85D7A68E#0\t{ref}\nAAAA#1\t{q1}\n", encoding="utf-8")
+            rep = t / "qc.tsv"
+            ok = subprocess.run(
+                [sys.executable, str(qc_script), str(seq), "--reference", "85D7A68E#0", "--ref-contigs", "1", "2", "--out", str(rep)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+            self.assertTrue(rep.exists())
+
+            # Mismatched header span (A234D56C_2 regression)
+            q_bad = t / "q_bad.fa.gz"
+            q_bad.write_text("", encoding="utf-8")
+            Path(f"{q_bad}.fai").write_text("BAD#2#4:1-100\t90\t1\t90\t91\n", encoding="utf-8")
+            seq_bad = t / "seq_bad.tsv"
+            seq_bad.write_text(f"85D7A68E#0\t{ref}\nBAD#2\t{q_bad}\n", encoding="utf-8")
+            bad = subprocess.run(
+                [sys.executable, str(qc_script), str(seq_bad), "--reference", "85D7A68E#0", "--ref-contigs", "1", "2"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("span mismatch", bad.stderr)
+
+            # Duplicate assembly signature (A234D56C_2 vs Brangus_maternal regression)
+            q_dup = t / "q_dup.fa.gz"
+            q_dup.write_text("", encoding="utf-8")
+            Path(f"{q_dup}.fai").write_text("DUP#2#1:1-4\t4\t1\t4\t5\nDUP#2#2\t2\t10\t2\t3\n", encoding="utf-8")
+            seq_dup = t / "seq_dup.tsv"
+            seq_dup.write_text(f"85D7A68E#0\t{ref}\nAAAA#1\t{q1}\nDUP#2\t{q_dup}\n", encoding="utf-8")
+            dup = subprocess.run(
+                [sys.executable, str(qc_script), str(seq_dup), "--reference", "85D7A68E#0", "--ref-contigs", "1", "2"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(dup.returncode, 0)
+            self.assertIn("Duplicate assembly content signature", dup.stderr)
+
+            # Unstripped reference ':1-<len>' suffix rejected
+            ref_range = t / "ref_range.fa.gz"
+            ref_range.write_text("", encoding="utf-8")
+            Path(f"{ref_range}.fai").write_text("85D7A68E#0#1:1-8\t8\t1\t8\t9\n85D7A68E#0#2\t4\t12\t4\t5\n", encoding="utf-8")
+            seq_rr = t / "seq_rr.tsv"
+            seq_rr.write_text(f"85D7A68E#0\t{ref_range}\nAAAA#1\t{q1}\n", encoding="utf-8")
+            rr = subprocess.run(
+                [sys.executable, str(qc_script), str(seq_rr), "--reference", "85D7A68E#0", "--ref-contigs", "1", "2"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(rr.returncode, 0)
+            self.assertIn("':start-end' suffix", rr.stderr)
+
+    def test_restart_run_env_seqfile_input_and_run_modes(self) -> None:
+        launcher = SCRIPTS_DIR / "run_cactus_pangenome_toil.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            out_dir = t / "out"
+            (out_dir / "logs").mkdir(parents=True)
+            (out_dir / "cactus_config.xml").write_text(BASE_XML, encoding="utf-8")
+            # Simulate Cactus update_seqfile mutating seqfile.tsv while seqfile.input.tsv stays intact.
+            (out_dir / "seqfile.input.tsv").write_text("85D7A68E#0\t/data/ref.fa.gz\n", encoding="utf-8")
+            (out_dir / "seqfile.tsv").write_text("85D7A68E\tfile:///data/ref.fa.gz\n_MINIGRAPH_\tfile:///data/mg.fa.gz\n", encoding="utf-8")
+            (out_dir / "logs" / "run.env").write_text(
+                "REFERENCE=85D7A68E\\#0\n"
+                "MG_MEMORY=96Gi\n"
+                "MAX_MEMORY=220Gi\n"
+                "SLURM_ACCOUNT=ls_pausch\n",
+                encoding="utf-8",
+            )
+            js = out_dir / "jobstore"
+            (js / "shared").mkdir(parents=True)
+            (js / "shared" / "rootJobStoreID").write_text("root-1\n", encoding="utf-8")
+
+            base_env = {
+                **os.environ,
+                "OUT_DIR": str(out_dir),
+                "BATCH_SYSTEM": "slurm",
+                "BINARIES_MODE": "local",
+                "CACTUS_VENV": "",
+                "VIRTUAL_ENV": "",
+                "DRY_RUN": "1",
+            }
+            res_r = subprocess.run(["bash", str(launcher), "BosTaurus_n1"], env=base_env, capture_output=True, text=True, check=True)
+            self.assertIn("--restart", res_r.stdout)
+            self.assertIn("--reference 85D7A68E#0", res_r.stdout)
+            self.assertIn("--mgMemory 96Gi", res_r.stdout)
+            self.assertIn("--maxMemory 220Gi", res_r.stdout)
+            self.assertIn("TOIL_SLURM_ARGS=-A ls_pausch\n", res_r.stdout)
+
+            # RUN_MODE=align disables clip/filter/indexing while keeping --mgSplit and full unchopped GFA.
+            align_env = {**base_env, "RUN_MODE": "align", "JOBSTORE": str(t / "js_align")}
+            res_a = subprocess.run(["bash", str(launcher), "Bovina"], env=align_env, capture_output=True, text=True, check=True)
+            self.assertIn("RUN_MODE=align\n", res_a.stdout)
+            self.assertIn("--mgSplit --delFilter 10000000 --clip 0 --filter 0 --unchopped-gfa full", res_a.stdout)
+            self.assertNotIn("--gbz", res_a.stdout)
+            self.assertNotIn("--giraffe", res_a.stdout)
+
+            # RUN_MODE=join invokes cactus-graphmap-join with *.raw.vg, *.hal, pruned *.sv.gfa.gz only, and --inputContigSizes.
+            (out_dir / "chrom-alignments").mkdir()
+            (out_dir / "chrom-alignments" / "chr1.raw.vg").write_text("", encoding="utf-8")
+            (out_dir / "chrom-alignments" / "chr1.hal").write_text("", encoding="utf-8")
+            (out_dir / "chrom-minigraph").mkdir()
+            (out_dir / "chrom-minigraph" / "chr1.sv.gfa.gz").write_text("", encoding="utf-8")
+            (out_dir / "chrom-minigraph" / "chr1.sv.unzipped.gfa.gz").write_text("", encoding="utf-8")
+            (out_dir / "graph.input-contig-sizes.tsv.gz").write_text("", encoding="utf-8")
+
+            join_env = {**base_env, "RUN_MODE": "join"}
+            res_j = subprocess.run(["bash", str(launcher), "Bovina"], env=join_env, capture_output=True, text=True, check=True)
+            self.assertIn("RUN_MODE=join\n", res_j.stdout)
+            self.assertIn(f"JOBSTORE={out_dir / 'jobstore_join'}\n", res_j.stdout)
+            self.assertIn("cactus-graphmap-join", res_j.stdout)
+            self.assertIn("chr1.raw.vg", res_j.stdout)
+            self.assertIn("chr1.hal", res_j.stdout)
+            self.assertIn("chr1.sv.gfa.gz", res_j.stdout)
+            self.assertNotIn("unzipped.gfa.gz", res_j.stdout)
+            self.assertIn("--inputContigSizes", res_j.stdout)
+            self.assertIn("--gbz clip filter", res_j.stdout)
+            self.assertNotIn("--mgCores", res_j.stdout)
+
+    def test_restart_batch_id_collision_and_local_job_sacct_scoping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            leader1 = t / "cactus_toil.101.err"
+            leader1.write_text(
+                "[2026-12-31T10:00:00+0100] [I] toil.leader: Issued job 'sanitize_fasta_header_batch' kind-sanitize/inst-a v1 with job batch system ID: 7 and disk: 10.0 Gi, memory: 4.0 Gi, cores: 1\n"
+                "[2026-12-31T10:00:01+0100] [I] toil.batchSystems.abstractGridEngineBatchSystem: Job sanitize_fasta_header_batch with batch system ID 7 queued as job 900101\n"
+                "[2026-12-31T10:02:00+0100] [I] toil.leader: Job ended: 'sanitize_fasta_header_batch' kind-sanitize/inst-a v1\n",
+                encoding="utf-8",
+            )
+            leader2 = t / "cactus_toil.102.err"
+            leader2.write_text(
+                "[2027-01-01T10:00:00+0100] [I] toil.leader: Issued job 'path_coverage_job' kind-pathcov/inst-b v1 with job batch system ID: 7 and disk: 10.0 Gi, memory: 13.6 Gi, cores: 1\n"
+                "[2027-01-01T10:00:01+0100] [I] toil.batchSystems.abstractGridEngineBatchSystem: Job path_coverage_job with batch system ID 7 queued as job 900102\n"
+                "[2027-01-01T10:01:00+0100] [I] toil.leader: Job ended: 'path_coverage_job' kind-pathcov/inst-b v1\n"
+                "[2027-01-01T10:02:00+0100] [I] toil.leader: Issued job 'clean_jobstore_files' kind-clean/inst-c v1 with job batch system ID: 8 and disk: 1.0 Gi, memory: 2.0 Gi, cores: 1\n"
+                "[2027-01-01T10:02:02+0100] [I] toil.leader: Job ended: 'clean_jobstore_files' kind-clean/inst-c v1\n",
+                encoding="utf-8",
+            )
+            cactus_log = t / "cactus_pangenome.log"
+            cactus_log.write_text(
+                '2027-01-01 10:02:01.000000: Successfully ran: "singularity exec -B /scratch/tmp.102.user/job:/mnt img.sif echo ok" in 1.0 seconds and 10.0 Mi memory\n',
+                encoding="utf-8",
+            )
+            sacct_file = t / "sacct.parsable.tsv"
+            sacct_file.write_text(
+                "JobID|JobName|State|Submit|Start|ElapsedRaw|TotalCPU|ReqCPUS|ReqMem|MaxRSS\n"
+                "102|cactus_pangenome|RUNNING|2027-01-01T09:59:00|2027-01-01T09:59:30|3600|00:10:00|16|4000Mc|\n"
+                "900101|toil_job_7_sanitize_fasta_header_batch|COMPLETED|2026-12-31T10:00:01|2026-12-31T10:00:11|100|00:01:30|1|4096Mc|\n"
+                "900102|toil_job_7_path_coverage_job|COMPLETED|2027-01-01T10:00:01|2027-01-01T10:00:06|50|00:00:45|1|13926Mc|\n",
+                encoding="utf-8",
+            )
+            out_tsv, hot_tsv = t / "timings.tsv", t / "hotspots.tsv"
+            subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "cactus_benchmark_report.py"),
+                    "--cactus-log", str(cactus_log),
+                    "--leader-err", str(leader1),
+                    "--leader-err", str(leader2),
+                    "--sacct", str(sacct_file),
+                    "-o", str(out_tsv),
+                    "--hotspots", str(hot_tsv),
+                ],
+                check=True,
+            )
+            with out_tsv.open("r", encoding="utf-8") as fin:
+                by_key = {(r["scope"], r["name"]): r for r in csv.DictReader(fin, delimiter="\t")}
+            with hot_tsv.open("r", encoding="utf-8") as fin:
+                hot_rows = list(csv.DictReader(fin, delimiter="\t"))
+
+            # Both batch_id=7 jobs remain distinct with their own req_mem_gb and SLURM IDs.
+            self.assertEqual(by_key[("task", "sanitize_fasta_header_batch")]["req_mem_gb"], "4.0")
+            self.assertEqual(by_key[("task", "path_coverage_job")]["req_mem_gb"], "13.6")
+            job_ids = {r["slurm_job_id"] for r in hot_rows if r["kind"] == "job"}
+            self.assertIn("900101", job_ids)
+            self.assertIn("900102", job_ids)
+            # Head runner job 102 leaked via /scratch/tmp.102.user must NOT appear as a worker job row.
+            self.assertNotIn("102", job_ids)
 
 
 if __name__ == "__main__":

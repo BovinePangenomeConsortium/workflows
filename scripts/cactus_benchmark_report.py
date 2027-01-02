@@ -297,7 +297,8 @@ def parse_log_files(
     all_lo = all_hi = None
     jobs: list[dict[str, Any]] = []; cmds: list[dict[str, Any]] = []
     active_by_instance: dict[str, dict[str, Any]] = {}
-    batch_to_job: dict[str, dict[str, Any]] = {}
+    inst_ver_to_job: dict[tuple[str, str], dict[str, Any]] = {}
+    batch_to_job: dict[tuple[str, str], dict[str, Any]] = {}
     slurm_to_job: dict[str, dict[str, Any]] = {}
 
     def touch_all(ts: float | None) -> None:
@@ -306,10 +307,13 @@ def parse_log_files(
         all_lo = ts if all_lo is None else min(all_lo, ts)
         all_hi = ts if all_hi is None else max(all_hi, ts)
 
-    def process_file(path: Path | None, parse_cmds: bool) -> None:
+    def process_file(path: Path | None, parse_cmds: bool, base_session: str) -> None:
         if not path or not path.exists(): return
         last_ts: float | None = None
         file_active_by_instance: dict[str, dict[str, Any]] = {}
+        session_idx = 0
+        prev_batch_num: int | None = None
+        session_id = base_session if base_session.startswith("leader:") else f"{base_session}:{session_idx}"
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             ts = parse_ts(line, default_tz)
             if ts is not None:
@@ -325,11 +329,21 @@ def parse_log_files(
                 else:
                     inst_id = raw_inst
                 batch_id = _clean_id(m.group("batch"))
+                if not base_session.startswith("leader:") and batch_id.isdigit():
+                    bnum = int(batch_id)
+                    if prev_batch_num is not None and (
+                        (bnum == 1 and prev_batch_num > 1) or (prev_batch_num - bnum > 50)
+                    ):
+                        session_idx += 1
+                        session_id = f"{base_session}:{session_idx}"
+                    prev_batch_num = bnum
                 req_mem = mem_str_gb(m.group("mem"))
                 req_cores = float(m.group("cores")) if m.group("cores") else 0.0
                 detail = f"{inst_id} {ver}".strip() if (inst_id and ver) else (inst_id or jname)
-                # Deduplicate across log files strictly by batch_id so every retry attempt stays separate.
-                rec = batch_to_job.get(batch_id)
+                # Key batch_id per leader/restart session so Toil restarts resetting IDs to 1 never collide.
+                rec = inst_ver_to_job.get((inst_id, ver)) if (inst_id and not base_session.startswith("leader:")) else None
+                if rec is None:
+                    rec = batch_to_job.get((session_id, batch_id))
                 if rec is None:
                     if inst_id and inst_id in active_by_instance:
                         prev = active_by_instance[inst_id]
@@ -340,36 +354,40 @@ def parse_log_files(
                                 prev["wall_sec"] = max(prev["wall_sec"], max(0.0, prev["end_ts"] - prev["start_ts"]))
                     rec = {
                         "kind": "job", "stage": classify(jname), "name": jname, "target": "",
-                        "slurm_job_id": batch_id, "batch_id": batch_id, "status": "RUNNING",
-                        "start_ts": eff_ts, "end_ts": None, "wall_sec": 0.0, "cpu_sec": 0.0, "wait_sec": 0.0,
-                        "req_cores": req_cores, "req_mem_gb": req_mem, "peak_mem_gb": 0.0,
-                        "cgroup_rss_gb": 0.0, "detail": detail,
+                        "slurm_job_id": batch_id, "batch_id": batch_id, "has_external_slurm_id": False,
+                        "status": "RUNNING", "start_ts": eff_ts, "end_ts": None, "wall_sec": 0.0,
+                        "cpu_sec": 0.0, "wait_sec": 0.0, "req_cores": req_cores, "req_mem_gb": req_mem,
+                        "peak_mem_gb": 0.0, "cgroup_rss_gb": 0.0, "detail": detail,
                     }
                     jobs.append(rec)
-                    batch_to_job[batch_id] = rec
-                    if inst_id: active_by_instance[inst_id] = rec
+                    if inst_id:
+                        active_by_instance[inst_id] = rec
+                        inst_ver_to_job[(inst_id, ver)] = rec
                 else:
                     if rec["start_ts"] is None and eff_ts is not None: rec["start_ts"] = eff_ts
                     if req_cores > 0 and rec["req_cores"] == 0.0: rec["req_cores"] = req_cores
                     if req_mem > 0 and rec["req_mem_gb"] == 0.0: rec["req_mem_gb"] = req_mem
                     if inst_id and rec["detail"] == jname: rec["detail"] = detail
                     if inst_id and inst_id not in active_by_instance: active_by_instance[inst_id] = rec
+                    if inst_id and (inst_id, ver) not in inst_ver_to_job: inst_ver_to_job[(inst_id, ver)] = rec
+                batch_to_job[(session_id, batch_id)] = rec
                 if inst_id: file_active_by_instance[inst_id] = rec
             elif (m := QUEUED_RE.search(line)):
                 jname, batch_id, slurm_id = m.group(1), _clean_id(m.group(2)), _clean_id(m.group(3))
-                rec = batch_to_job.get(batch_id) or slurm_to_job.get(slurm_id)
+                rec = batch_to_job.get((session_id, batch_id)) or slurm_to_job.get(slurm_id)
                 if rec is None:
                     rec = {
                         "kind": "job", "stage": classify(jname), "name": jname, "target": "",
-                        "slurm_job_id": slurm_id, "batch_id": batch_id, "status": "RUNNING",
-                        "start_ts": eff_ts, "end_ts": None, "wall_sec": 0.0, "cpu_sec": 0.0, "wait_sec": 0.0,
-                        "req_cores": 0.0, "req_mem_gb": 0.0, "peak_mem_gb": 0.0,
-                        "cgroup_rss_gb": 0.0, "detail": jname,
+                        "slurm_job_id": slurm_id, "batch_id": batch_id, "has_external_slurm_id": True,
+                        "status": "RUNNING", "start_ts": eff_ts, "end_ts": None, "wall_sec": 0.0,
+                        "cpu_sec": 0.0, "wait_sec": 0.0, "req_cores": 0.0, "req_mem_gb": 0.0,
+                        "peak_mem_gb": 0.0, "cgroup_rss_gb": 0.0, "detail": jname,
                     }
                     jobs.append(rec)
-                    batch_to_job[batch_id] = rec
+                    batch_to_job[(session_id, batch_id)] = rec
                 else:
                     rec["slurm_job_id"] = slurm_id
+                    rec["has_external_slurm_id"] = True
                 slurm_to_job[slurm_id] = rec
             elif (m := FAILED_ATTEMPT_RE.search(line)):
                 jname, raw_inst = m.group("name"), m.group("inst") or ""
@@ -416,9 +434,9 @@ def parse_log_files(
 
     # Parse leader_err logs first so exact ISO+TZ timestamps populate job records before cactus_pangenome.log is merged.
     parse_leader_cmds = log_path is None or not log_path.exists()
-    for lp in leader_paths:
-        process_file(lp, parse_cmds=parse_leader_cmds)
-    process_file(log_path, parse_cmds=True)
+    for idx, lp in enumerate(leader_paths):
+        process_file(lp, parse_cmds=parse_leader_cmds, base_session=f"leader:{idx}")
+    process_file(log_path, parse_cmds=True, base_session="log")
     _link_cmds_to_jobs(cmds, jobs)
     return all_lo, all_hi, jobs, cmds
 
@@ -561,7 +579,13 @@ def build_reports(
     leader_paths = _as_path_list(leader_err_path)
     default_tz = detect_default_tz(*leader_paths, log_path)
     all_lo, all_hi, jobs, cmds = parse_log_files(log_path, leader_paths)
-    known_slurm_ids = {j["slurm_job_id"] for j in jobs if j.get("slurm_job_id")} | {c["slurm_job_id"] for c in cmds if c.get("slurm_job_id")}
+    ext_slurm_ids = {j["slurm_job_id"] for j in jobs if j.get("has_external_slurm_id") and j.get("slurm_job_id")}
+    if ext_slurm_ids:
+        known_slurm_ids = ext_slurm_ids
+    else:
+        known_slurm_ids = {j["slurm_job_id"] for j in jobs if j.get("slurm_job_id")} | {
+            c["slurm_job_id"] for c in cmds if c.get("slurm_job_id")
+        }
     sacct_rows = load_sacct(sacct_arg, known_slurm_ids, default_tz, sacct_out)
     if sacct_rows:
         all_lo, all_hi = enrich_with_sacct(jobs, all_lo, all_hi, sacct_rows)
