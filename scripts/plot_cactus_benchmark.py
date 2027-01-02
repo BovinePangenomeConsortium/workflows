@@ -114,6 +114,39 @@ def load_benchmark_tables(
                 parsed["eff_threads"] = parsed["cpu_sec"] / parsed["wall_sec"]
             parsed["used_mem_gb"] = max(parsed["peak_mem_gb"], parsed["cgroup_rss_gb"])
             hotspots.append(parsed)
+
+    # Backfill chromosome targets (e.g. cactus_consolidated(X):, 29.batch1of2) and process peaks onto job rows.
+    cons_chr_re = re.compile(r"\(([^():]+)\):?$")
+    batch_chr_re = re.compile(r"^(.+?)\.batch\d+of\d+$", re.I)
+    cmd_chrom_by_sid: dict[str, str] = {}
+    cmd_peak_by_sid: dict[str, float] = {}
+    for h in hotspots:
+        if h.get("kind") != "cmd":
+            continue
+        sid = str(h.get("slurm_job_id") or "")
+        if not sid:
+            continue
+        if h["peak_mem_gb"] > cmd_peak_by_sid.get(sid, 0.0):
+            cmd_peak_by_sid[sid] = h["peak_mem_gb"]
+        if sid not in cmd_chrom_by_sid:
+            cm = cons_chr_re.search(str(h.get("name") or ""))
+            if cm and _norm_chrom(cm.group(1)):
+                cmd_chrom_by_sid[sid] = cm.group(1)
+            else:
+                raw_t = str(h.get("target") or "")
+                bm = batch_chr_re.match(raw_t)
+                cand = bm.group(1) if bm else raw_t
+                if _norm_chrom(cand):
+                    cmd_chrom_by_sid[sid] = cand
+    for h in hotspots:
+        if h.get("kind") != "job":
+            continue
+        sid = str(h.get("slurm_job_id") or "")
+        if not _norm_chrom(str(h.get("target") or "")) and sid in cmd_chrom_by_sid:
+            h["target"] = cmd_chrom_by_sid[sid]
+        if h["peak_mem_gb"] <= 0.0 and sid in cmd_peak_by_sid:
+            h["peak_mem_gb"] = cmd_peak_by_sid[sid]
+            h["used_mem_gb"] = max(h["peak_mem_gb"], h["cgroup_rss_gb"])
     return stages, tasks, hotspots
 
 
@@ -268,34 +301,33 @@ def write_summary_artifacts(out_dir: Path, summary: dict[str, Any], title_prefix
     (out_dir / "issue_summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _annotate_clusters(ax: Any, points: list[tuple[float, float, str, str]], preferred: tuple[str, ...], offsets: list[tuple[int, int]], min_ratio: float = 1.5, max_labels: int = 7) -> None:
+def _annotate_named(
+    ax: Any,
+    points: list[tuple[float, float, str, str]],
+    placements: dict[str, tuple[tuple[float, float], str]],
+) -> None:
+    """Place exact-name cluster callouts at explicit data-space text positions with clean leader lines."""
     by_name: dict[str, list[tuple[float, float]]] = defaultdict(list)
     for x, y, name, _st in points:
         if x > 0 and y > 0:
             by_name[name].append((x, y))
-    cands: list[tuple[int, float, str, float, float]] = []
-    for name, coords in by_name.items():
+    for name, (txy, label) in placements.items():
+        coords = by_name.get(name)
+        if not coords:
+            continue
         mx = _median([c[0] for c in coords])
         my = _median([c[1] for c in coords])
-        ratio = mx / my if my > 0 else 0.0
-        is_pref = any(p in name.lower() for p in preferred)
-        if is_pref or ratio >= min_ratio:
-            cands.append((0 if is_pref else 1, -ratio * mx, name, mx, my))
-    cands.sort()
-    chosen = cands[:max_labels]
-    for idx, (_, _, name, mx, my) in enumerate(chosen):
-        dx, dy = offsets[idx % len(offsets)]
-        label = name if len(name) <= 22 else name[:20] + "…"
         ax.annotate(
             label,
             xy=(mx, my),
-            xytext=(dx, dy),
-            textcoords="offset points",
+            xytext=txy,
+            textcoords="data",
             fontsize=7.3,
-            fontweight="semibold",
-            color="#222222",
-            bbox=dict(boxstyle="round,pad=0.18", fc="white", ec="#999999", alpha=0.88, lw=0.6),
-            arrowprops=dict(arrowstyle="-", color="#666666", lw=0.7, shrinkA=0, shrinkB=2),
+            fontweight="normal",
+            color="#111111",
+            bbox=dict(boxstyle="round,pad=0.20", fc="white", ec="#888888", alpha=0.92, lw=0.65),
+            arrowprops=dict(arrowstyle="-", color="#555555", lw=0.75, shrinkA=0, shrinkB=2.5),
+            zorder=6,
         )
 
 
@@ -385,11 +417,16 @@ def render_plots(
         ax.text(hi * 0.65, hi * 0.76, "100%", fontsize=7, color="#222222", rotation=38)
         ax.text(hi * 0.62, hi * 0.165, "25%", fontsize=7, color="#555555", rotation=38)
         ax.text(hi * 0.62, hi * 0.068, "10%", fontsize=7, color="#777777", rotation=38)
-    _annotate_clusters(
-        ax, mem_pts,
-        preferred=("cactus_cons", "filter_paf_deletions", "minigraph_construct", "vg_to_gfa", "make_vg_indexes"),
-        offsets=[(-110, 12), (-95, 22), (-105, -24), (-10, -28), (-65, 28), (-95, 0)],
-        min_ratio=3.0, max_labels=6,
+    _annotate_named(
+        ax,
+        mem_pts,
+        {
+            "make_vg_indexes": ((1.1, 310.0), "make_vg_indexes\n(189 → 129 GiB med)"),
+            "cactus_cons": ((4.5, 48.0), "cactus_cons\n(626 → 27 GiB med)"),
+            "minigraph_construct": ((0.18, 12.0), "minigraph_construct\n(158 → 29 GiB med)"),
+            "filter_paf_deletions": ((18.0, 0.22), "filter_paf_deletions\n(198 → 4.9 GiB med)"),
+            "vg_to_gfa": ((0.16, 1.5), "vg_to_gfa"),
+        },
     )
     ax.set_xlabel("Requested memory (GiB)")
     ax.set_ylabel("Used peak memory (GiB, max process/cgroup)")
@@ -430,11 +467,16 @@ def render_plots(
         ax.text(hi * 0.58, hi * 0.72, "100%", fontsize=7, color="#222222", rotation=38)
         ax.text(hi * 0.58, hi * 0.16, "25%", fontsize=7, color="#555555", rotation=38)
         ax.text(hi * 0.58, hi * 0.032, "5%", fontsize=7, color="#777777", rotation=38)
-    _annotate_clusters(
-        ax, wt_pts,
-        preferred=("minigraph_map_one", "cactus_cons", "make_vg_indexes", "unchopped_gfa_merge"),
-        offsets=[(-110, 14), (-95, -24), (-95, 22), (-105, 0), (-75, 26)],
-        min_ratio=8.0, max_labels=5,
+    _annotate_named(
+        ax,
+        wt_pts,
+        {
+            "minigraph_map_one": ((0.22, 400.0), "minigraph_map_one\n(184 → 171 min med)"),
+            "make_vg_indexes": ((0.22, 85.0), "make_vg_indexes\n(428 → 157 min med)"),
+            "cactus_cons": ((0.18, 14.0), "cactus_cons\n(158 → 12 min med)"),
+            "minigraph_construct": ((180.0, 1.4), "minigraph_construct"),
+            "export_pruned_minigraph_gfa_wrapper": ((110.0, 0.08), "export_pruned_gfa"),
+        },
     )
     ax.set_xlabel("Requested walltime (minutes, sacct Timelimit)")
     ax.set_ylabel("Used walltime (minutes, ElapsedRaw)")
@@ -473,11 +515,17 @@ def render_plots(
         hw = max(0.45, tier * 0.04)
         ax.plot([tier - hw, tier + hw], [med, med], color="#111111", lw=2.1, zorder=4)
     if thr_pts:
-        _annotate_clusters(
-            ax, thr_pts,
-            preferred=("deconstruct", "make_vg_indexes", "make_giraffe_indexes", "make_haplo_index", "cactus_cons", "minigraph_map_batch"),
-            offsets=[(-112, 2), (-118, 18), (-125, -18), (-115, 34), (-95, -24), (-95, 14)],
-            min_ratio=2.5, max_labels=6,
+        _annotate_named(
+            ax,
+            thr_pts,
+            {
+                "minigraph_map_batch": ((11.5, 23.5), "minigraph_map_batch (13.6)"),
+                "cactus_cons": ((15.5, 16.0), "cactus_cons (8.0)"),
+                "make_haplo_index": ((17.5, 10.6), "make_haplo_index (2.2)"),
+                "deconstruct": ((18.5, 7.6), "deconstruct (1.7)"),
+                "make_giraffe_indexes": ((16.8, 4.6), "make_giraffe_indexes (1.8)"),
+                "make_vg_indexes": ((16.8, 1.6), "make_vg_indexes (1.5)"),
+            },
         )
     ax.set_xlim(0, top_c); ax.set_ylim(0, top_c)
     ax.set_xlabel("Requested cores (ReqCPUS)")
@@ -645,8 +693,11 @@ def render_plots(
             transform=ax.transAxes, ha="right", va="bottom", fontsize=7.6,
             bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#999999", alpha=0.92),
         )
-        ax.text(60.0 * 1.08, max(counts) * 0.94, "60 s", color="#D55E00", fontsize=7.4, fontweight="bold")
-        ax.text(300.0 * 1.08, max(counts) * 0.84, "5 min", color="#CC79A7", fontsize=7.4, fontweight="bold")
+        ax.text(60.0 * 1.12, max(counts) * 0.94, "60 s", color="#D55E00", fontsize=7.6, fontweight="bold")
+        ax.text(
+            300.0 * 1.14, max(counts) * 0.72, "5 min", color="#CC79A7", fontsize=7.6, fontweight="bold",
+            bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.85),
+        )
     ax.set_xlabel("Job runtime (seconds, log scale)")
     ax.set_ylabel("Number of SLURM jobs")
     ax.set_title(f"D. Job runtime distribution (n={len(durs)} SLURM jobs)")
@@ -725,7 +776,7 @@ def render_plots(
             )
             ax.axhline(req_line, color="#222222", lw=1.0, ls="--", label=f"Requested ({req_line:.0f})")
             ax.set_ylim(0, req_line * 1.12)
-            ax.legend(fontsize=7.6, loc="center right")
+            ax.legend(fontsize=7.6, loc="upper left", bbox_to_anchor=(0.01, 0.90))
         else:
             ax.text(0.5, 0.5, "No chromosome-tagged\ncompute jobs", ha="center", va="center", transform=ax.transAxes)
         _tick_chroms(ax)

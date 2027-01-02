@@ -279,6 +279,8 @@ def _link_cmds_to_jobs(cmds: list[dict[str, Any]], jobs: list[dict[str, Any]]) -
     from collections import Counter
     slurm_to_job = {j["slurm_job_id"]: j for j in jobs if j.get("slurm_job_id")}
     targets_by_sid: dict[str, list[str]] = {}
+    cons_chr_re = re.compile(r"\(([^():]+)\):?$")
+    batch_chr_re = re.compile(r"^(.+?)\.batch\d+of\d+$", re.I)
     for c in cmds:
         sid = c.get("slurm_job_id")
         if sid and sid in slurm_to_job:
@@ -288,15 +290,22 @@ def _link_cmds_to_jobs(cmds: list[dict[str, Any]], jobs: list[dict[str, Any]]) -
             if c["peak_mem_gb"] > j["peak_mem_gb"]: j["peak_mem_gb"] = c["peak_mem_gb"]
             if (c["stage"] == "07_other" or c["name"].lower() in STREAM_HELPERS) and j["stage"] != "07_other":
                 c["stage"] = j["stage"]
+            if cm := cons_chr_re.search(str(c.get("name") or "")):
+                targets_by_sid.setdefault(sid, []).append(cm.group(1))
             if c.get("target"):
-                targets_by_sid.setdefault(sid, []).append(c["target"])
+                raw_t = str(c["target"])
+                bm = batch_chr_re.match(raw_t)
+                targets_by_sid.setdefault(sid, []).append(bm.group(1) if bm else raw_t)
     chrom_re = re.compile(r"^(?:chrother|(?:chr)?(?:[1-9]\d?|X|Y|MT?))$", re.I)
     for sid, tlist in targets_by_sid.items():
         j = slurm_to_job[sid]
-        if j.get("target"):
-            continue
-        chrom_hit = next((t for t in tlist if chrom_re.match(t)), "")
-        j["target"] = chrom_hit if chrom_hit else Counter(tlist).most_common(1)[0][0]
+        if j.get("target") and not chrom_re.match(str(j["target"])):
+            chrom_hit = next((t for t in tlist if chrom_re.match(t)), "")
+            if chrom_hit:
+                j["target"] = chrom_hit
+        elif not j.get("target"):
+            chrom_hit = next((t for t in tlist if chrom_re.match(t)), "")
+            j["target"] = chrom_hit if chrom_hit else Counter(tlist).most_common(1)[0][0]
 
 
 def _as_path_list(paths: Path | list[Path] | None) -> list[Path]:
